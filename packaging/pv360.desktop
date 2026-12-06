@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PV360
+GenericName=Cooler LCD editor
+Comment=Design what the Peerless Vision 360 screen shows
+Exec=pv360
+Icon=pv360
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=thermalright;aio;cooler;lcd;screen;
+StartupWMClass=pv360

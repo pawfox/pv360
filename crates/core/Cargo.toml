@@ -1,0 +1,27 @@
+[package]
+name = "pv360-core"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+chrono = "0.4.45"
+fast_image_resize = { version = "6.2.0", optional = true }
+fontdue = "0.9.5"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+libc = "0.2.191"
+libloading = "0.9.1"
+log = "0.4.35"
+memmap2 = "0.9.12"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+zune-jpeg = "0.5.15"
+
+[features]
+# Media import (GIF/PNG/JPEG/WebP decode + resize). Only the GUI/CLI needs it;
+# the daemon stays lean without it.
+import = ["dep:image", "dep:fast_image_resize"]

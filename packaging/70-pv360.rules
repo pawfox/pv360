@@ -1,0 +1,5 @@
+# Thermalright Peerless Vision 360 LCD (ChiZhu Tech USB display, 87ad:70db).
+# Lets the logged-in user drive the screen without root, and starts the
+# pv360d user service when the cooler appears.
+# Must sort before 73-seat-late.rules for the uaccess tag to take effect.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="87ad", ATTRS{idProduct}=="70db", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="pv360d.service"

@@ -1,0 +1,16 @@
+[Unit]
+Description=PV360 – Thermalright Peerless Vision 360 LCD driver
+Documentation=https://github.com/pawfox/pv360
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pv360d
+Restart=on-failure
+RestartSec=3
+Nice=5
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
