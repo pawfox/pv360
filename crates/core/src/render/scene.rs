@@ -172,6 +172,7 @@ impl Scene {
             };
             self.background(cv, &bg);
         }
+        self.fonts.outline = cfg.text_outline && cfg.background.kind == BackgroundKind::Media;
         for (i, w) in cfg.widgets.iter().enumerate() {
             if !w.visible {
                 continue;

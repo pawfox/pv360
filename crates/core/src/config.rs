@@ -375,6 +375,8 @@ pub struct Config {
     /// How often an unchanged frame is re-sent so the panel keeps showing it.
     pub keepalive_ms: u32,
     pub temp_unit: TempUnit,
+    /// Contrasting outline behind text when the background is an image/GIF/video.
+    pub text_outline: bool,
     /// Colours gauges switch to past their warn / crit thresholds.
     pub warn_color: Rgba,
     pub crit_color: Rgba,
@@ -391,11 +393,12 @@ impl Default for Config {
             screen_on: true,
             brightness: 100,
             rotation: 0,
-            jpeg_quality: 90,
+            jpeg_quality: 97,
             max_fps: 30,
             sensor_interval_ms: 1000,
             keepalive_ms: 500,
             temp_unit: TempUnit::Celsius,
+            text_outline: true,
             warn_color: Rgba::rgb(0xff, 0xb0, 0x20),
             crit_color: Rgba::rgb(0xff, 0x3b, 0x3b),
             background: Background::default(),
@@ -482,6 +485,6 @@ mod tests {
         // Partial files fill in defaults.
         let p: Config = toml::from_str("brightness = 40\n").unwrap();
         assert_eq!(p.brightness, 40);
-        assert_eq!(p.jpeg_quality, 90);
+        assert_eq!(p.jpeg_quality, 97);
     }
 }

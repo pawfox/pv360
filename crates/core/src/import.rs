@@ -46,11 +46,13 @@ pub struct ImportOptions {
     /// Frame rate for videos.
     pub video_fps: u32,
     pub quality: u8,
+    /// Smooth away GIF dither dots (only applied when dithering is detected).
+    pub smooth: bool,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
-        ImportOptions { fit: Fit::Cover, background: Rgba::BLACK, max_frames: 900, video_fps: 24, quality: 92 }
+        ImportOptions { fit: Fit::Cover, background: Rgba::BLACK, max_frames: 900, video_fps: 24, quality: 97, smooth: true }
     }
 }
 
@@ -109,6 +111,7 @@ fn import_image(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
     };
 
     if let Some(frames) = animated {
+        let mut dithered = None;
         for (i, f) in frames.enumerate() {
             if i >= opts.max_frames {
                 log::warn!("truncated to {} frames", opts.max_frames);
@@ -123,7 +126,11 @@ fn import_image(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
             }
             let buf = f.into_buffer();
             let (w, h) = buf.dimensions();
-            let rgb = scaler.scale_rgba(buf.as_raw(), w, h)?;
+            let mut raw = buf.into_raw();
+            if opts.smooth && ext == "gif" && *dithered.get_or_insert_with(|| is_dithered(&raw, w as usize, h as usize)) {
+                undither(&mut raw, w as usize, h as usize);
+            }
+            let rgb = scaler.scale_rgba(&raw, w, h)?;
             out.push((encode_rgb(&rgb, WIDTH as u16, HEIGHT as u16, opts.quality), ms));
             if i % 4 == 0 {
                 progress((i as f32 / opts.max_frames as f32).min(0.95));
@@ -193,6 +200,71 @@ fn import_video(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
     Ok(out)
 }
 
+fn luma(p: &[u8]) -> i32 {
+    (p[0] as i32 * 77 + p[1] as i32 * 150 + p[2] as i32 * 29) >> 8
+}
+
+/// Dithering makes many pixels slightly brighter or darker than both of their
+/// horizontal neighbours; flat art, pixel art and smooth photos don't.
+fn is_dithered(rgba: &[u8], w: usize, h: usize) -> bool {
+    if w < 3 || h == 0 {
+        return false;
+    }
+    let mut hits = 0usize;
+    for row in rgba.chunks_exact(w * 4) {
+        for x in 1..w - 1 {
+            let l = |x: usize| luma(&row[x * 4..x * 4 + 3]);
+            let (a, b) = (l(x) - l(x - 1), l(x) - l(x + 1));
+            if a.signum() == b.signum() && (4..64).contains(&a.abs()) && (4..64).contains(&b.abs()) {
+                hits += 1;
+            }
+        }
+    }
+    hits * 100 > (w - 2) * h * 15
+}
+
+/// Average out dither dots while keeping real edges: a joint bilateral filter
+/// whose range weights come from a blurred copy of the frame, where the dots
+/// are already gone but edges between objects remain.
+fn undither(rgba: &mut Vec<u8>, w: usize, h: usize) {
+    const R: i32 = 3;
+    let gauss = |sigma: f32| move |dx: i32, dy: i32| (-((dx * dx + dy * dy) as f32) / (2.0 * sigma * sigma)).exp();
+    // Range weight by squared colour distance / 64.
+    let range: Vec<f32> = (0..256).map(|i| (-(i as f32 * 64.0) / (2.0 * 28.0 * 28.0)).exp()).collect();
+    let filter = |src: &[u8], guide: Option<&[u8]>, space: &dyn Fn(i32, i32) -> f32| {
+        let taps: Vec<(i32, i32, f32)> = (-R..=R).flat_map(|dy| (-R..=R).map(move |dx| (dx, dy))).map(|(dx, dy)| (dx, dy, space(dx, dy))).collect();
+        let mut out = src.to_vec();
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let i = (y as usize * w + x as usize) * 4;
+                let (mut acc, mut total) = ([0f32; 3], 0f32);
+                for &(dx, dy, s) in &taps {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let j = (ny as usize * w + nx as usize) * 4;
+                    let mut k = s;
+                    if let Some(g) = guide {
+                        let dist: i32 = (0..3).map(|c| (g[i + c] as i32 - g[j + c] as i32).pow(2)).sum();
+                        k *= range[(dist as usize / 64).min(255)];
+                    }
+                    for c in 0..3 {
+                        acc[c] += src[j + c] as f32 * k;
+                    }
+                    total += k;
+                }
+                for c in 0..3 {
+                    out[i + c] = (acc[c] / total).round() as u8;
+                }
+            }
+        }
+        out
+    };
+    let guide = filter(rgba, None, &gauss(1.2));
+    *rgba = filter(rgba, Some(&guide), &gauss(1.6));
+}
+
 struct Scaler {
     resizer: Resizer,
     fit: Fit,
@@ -241,5 +313,31 @@ impl Scaler {
                 Ok(out)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        (0..64 * 64).flat_map(|i| [f(i % 64, i / 64); 3].into_iter().chain([255])).collect()
+    }
+
+    #[test]
+    fn dither_is_detected_and_removed() {
+        // Left half 100±15, right half 200±15 in a checkerboard.
+        let mut px = picture(|x, y| (if x < 32 { 100 } else { 200 }) + if (x + y) % 2 == 0 { 15 } else { 0 });
+        assert!(is_dithered(&px, 64, 64));
+        undither(&mut px, 64, 64);
+        let at = |x: usize, y: usize| px[(y * 64 + x) * 4] as i32;
+        assert!((at(10, 30) - at(11, 30)).abs() <= 4, "dots remain");
+        assert!(at(34, 30) - at(29, 30) > 70, "edge was blurred away");
+    }
+
+    #[test]
+    fn clean_art_is_left_alone() {
+        assert!(!is_dithered(&picture(|x, y| if (x / 4 + y / 4) % 2 == 0 { 30 } else { 220 }), 64, 64));
+        assert!(!is_dithered(&picture(|x, _| (x * 4) as u8), 64, 64));
     }
 }

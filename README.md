@@ -14,11 +14,10 @@ It has two parts:
 * **`pv360`** is the editor. With no arguments it opens the GUI; with a
   command it works as a CLI. You only need it open while you change things.
 
-> **Status:** this has been tested end-to-end in dry-run mode, which renders,
-> encodes and "sends" frames to a file. It has **not yet been run against a
-> real cooler.** The USB protocol comes from the thermalright-trcc-linux
-> project's work on this exact device. If the screen doesn't change, see
-> [Troubleshooting](#troubleshooting).
+> **Status:** confirmed working on a real Peerless Vision 360 ARGB White V2
+> (panel PM 4 / SUB 5). Other panel variants are untested. The USB protocol
+> comes from the thermalright-trcc-linux project's work on this exact device.
+> If the screen doesn't change, see [Troubleshooting](#troubleshooting).
 
 ## Features
 
@@ -33,6 +32,8 @@ It has two parts:
   * Media is converted once into pre-scaled 480×480 frames, so playback costs
     almost nothing.
   * Playback speed and darkening are adjustable.
+  * Dithered GIFs are smoothed on import, and text gets an outline so it
+    stays readable. Both can be turned off.
 * **Editor:**
   * The preview is live. Drag widgets around on it; they snap to the centre
     lines.
@@ -173,7 +174,7 @@ Here is why it stays light:
   A plain media background is passed straight through with no decoding.
 * Frames with brightness or rotation applied are cached, up to 24 MB, so later
   loops cost nothing.
-* Drawing is about 0.2–1.5 ms and JPEG encoding about 2 ms per update.
+* Drawing is about 0.2–1.5 ms and JPEG encoding about 2–4 ms per update.
 * The daemon runs at nice 5 with idle I/O priority, and glibc is limited to
   one malloc arena.
 

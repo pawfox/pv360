@@ -21,6 +21,7 @@ USAGE:
   pv360 themes                List layouts and saved themes
   pv360 import <file> [--name N] [--fit cover|contain|stretch] [--fps N]
                               Import an image, GIF or video and show it
+                              (--no-smooth keeps a GIF's dither dots)
   pv360 media [<name>]        List imported media, or show one
   pv360 sensors               List every sensor and its id
   pv360 snapshot <out.jpg>    Save the frame currently on the cooler
@@ -143,6 +144,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             Some("stretch") => Fit::Stretch,
                             _ => return Err("--fit cover|contain|stretch".into()),
                         }
+                    }
+                    "--no-smooth" => {
+                        opts.smooth = false;
+                        i += 1;
+                        continue;
                     }
                     "--fps" => opts.video_fps = args.get(i + 1).and_then(|s| s.parse().ok()).ok_or("--fps needs a number")?,
                     o => return Err(format!("unknown option {o}")),

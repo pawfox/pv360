@@ -358,6 +358,7 @@ impl App {
 
     pub(super) fn tab_background(&mut self, ui: &mut egui::Ui) {
         let bg = &mut self.cfg.background;
+        let text_outline = &mut self.cfg.text_outline;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut bg.kind, BackgroundKind::Color, "Solid colour");
             ui.selectable_value(&mut bg.kind, BackgroundKind::Gradient, "Gradient");
@@ -402,6 +403,9 @@ impl App {
                     ui.label("Darken");
                     ui.add(egui::Slider::new(&mut bg.dim, 0..=90).suffix("%")).on_hover_text("Keeps text readable on busy GIFs");
                     ui.end_row();
+                    ui.label("Text outline");
+                    ui.checkbox(text_outline, "").on_hover_text("Dark edge around text so it stands out from the picture");
+                    ui.end_row();
                 }
             });
         });
@@ -422,6 +426,7 @@ impl App {
                 }
             });
             ui.add(egui::DragValue::new(&mut self.import_opts.video_fps).range(5..=60).suffix(" fps (video)"));
+            ui.checkbox(&mut self.import_opts.smooth, "Smooth GIFs").on_hover_text("Removes the dot pattern of dithered GIFs while importing");
         });
         ui.label(
             RichText::new("Tip: you can also drop files onto the window. Frames are pre-scaled to 480×480 once, so playback is nearly free.")

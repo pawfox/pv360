@@ -22,6 +22,36 @@ pub fn font_bytes(k: FontKind) -> &'static [u8] {
 struct Glyph {
     m: Metrics,
     bitmap: Vec<u8>,
+    /// Soft outline, `HALO` pixels larger than the glyph on every side.
+    /// Built on first use.
+    halo: Vec<u8>,
+}
+
+/// Outline margin around a glyph in pixels.
+const HALO: usize = 3;
+
+/// Dilate a coverage bitmap by ~1.5 px, fading out over `HALO` pixels.
+fn halo(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (ow, oh) = (w + 2 * HALO, h + 2 * HALO);
+    let mut out = vec![0u8; ow * oh];
+    let r = HALO as i32;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            let k = ((HALO as f32 + 0.5 - d) / 2.0).clamp(0.0, 1.0);
+            if k <= 0.0 {
+                continue;
+            }
+            let k = (k * 256.0) as u32;
+            for y in 0..h {
+                let o = (y as i32 + r + dy) as usize * ow + (r + dx) as usize;
+                for (d, s) in out[o..o + w].iter_mut().zip(&src[y * w..(y + 1) * w]) {
+                    *d = (*d).max(((*s as u32 * k) >> 8) as u8);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -29,6 +59,8 @@ pub struct Fonts {
     fonts: [Option<Font>; 3],
     glyphs: HashMap<(u8, char, u32), Glyph>,
     caps: HashMap<(u8, u32), f32>,
+    /// Draw a contrasting outline behind text (for busy backgrounds).
+    pub outline: bool,
 }
 
 fn idx(k: FontKind) -> usize {
@@ -55,7 +87,7 @@ impl Fonts {
                 self.glyphs.clear();
             }
             let (m, bitmap) = self.font(k).rasterize(ch, size);
-            self.glyphs.insert(key, Glyph { m, bitmap });
+            self.glyphs.insert(key, Glyph { m, bitmap, halo: Vec::new() });
         }
         &self.glyphs[&key]
     }
@@ -92,12 +124,23 @@ impl Fonts {
             return;
         }
         let width = self.measure(k, size, text);
-        let mut pen = match align {
+        let left = match align {
             Align::Left => x,
             Align::Center => x - width / 2.0,
             Align::Right => x - width,
         };
         let baseline = (y + self.cap_height(k, size) / 2.0).round();
+        if self.outline {
+            // All outlines go first so none covers a neighbouring letter.
+            let luma = 0.299 * c.0 as f32 + 0.587 * c.1 as f32 + 0.114 * c.2 as f32;
+            let edge = if luma > 110.0 { Rgba(0, 0, 0, 255) } else { Rgba(255, 255, 255, 255) };
+            self.pass(cv, text, left, baseline, size, k, edge.with_alpha((c.3 as f32 * 0.8) as u8), true);
+        }
+        self.pass(cv, text, left, baseline, size, k, c, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pass(&mut self, cv: &mut Canvas, text: &str, mut pen: f32, baseline: f32, size: f32, k: FontKind, c: Rgba, outline: bool) {
         let mut prev: Option<char> = None;
         for ch in text.chars() {
             if let Some(p) = prev {
@@ -108,10 +151,18 @@ impl Fonts {
             let gy = (baseline - g.m.height as f32 - g.m.ymin as f32) as i32;
             let adv = g.m.advance_width;
             let (w, h) = (g.m.width, g.m.height);
-            // Split borrow: copy out what we need from the cache entry.
-            let bitmap = std::mem::take(&mut self.glyphs.get_mut(&(idx(k) as u8, ch, (size * 4.0) as u32)).unwrap().bitmap);
-            cv.mask(gx, gy, w, h, &bitmap, c);
-            self.glyphs.get_mut(&(idx(k) as u8, ch, (size * 4.0) as u32)).unwrap().bitmap = bitmap;
+            if w > 0 && h > 0 {
+                let g = self.glyphs.get_mut(&(idx(k) as u8, ch, (size * 4.0) as u32)).unwrap();
+                if outline {
+                    if g.halo.is_empty() {
+                        g.halo = halo(&g.bitmap, w, h);
+                    }
+                    let m = HALO as i32;
+                    cv.mask(gx - m, gy - m, w + 2 * HALO, h + 2 * HALO, &g.halo, c);
+                } else {
+                    cv.mask(gx, gy, w, h, &g.bitmap, c);
+                }
+            }
             pen += adv;
             prev = Some(ch);
         }

@@ -3,7 +3,7 @@
 
 use super::canvas::Canvas;
 use crate::protocol::MAX_FRAME_BYTES;
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use jpeg_encoder::{ColorType, Encoder, QuantizationTableType, SamplingFactor};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -50,6 +50,9 @@ pub fn encode_rgb(rgb: &[u8], w: u16, h: u16, quality: u8) -> Vec<u8> {
     let mut enc = Encoder::new(&mut out, quality);
     // Full-resolution chroma: subsampling makes coloured text edges fringe.
     enc.set_sampling_factor(SamplingFactor::F_1_1);
+    // The standard chroma table is so coarse that smooth areas turn into visible
+    // 8×8 blocks on the panel; give colour the same precision as brightness.
+    enc.set_quantization_tables(QuantizationTableType::Default, QuantizationTableType::Flat);
     if let Err(e) = enc.encode(rgb, w, h, ColorType::Rgb) {
         log::error!("JPEG encode failed: {e}");
     }
