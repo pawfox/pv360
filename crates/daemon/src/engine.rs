@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub enum Event {
+    /// Stop once the current frame is complete.
+    Quit,
     ConfigChanged,
     ReloadMedia,
     Reconnect,
@@ -231,6 +233,8 @@ impl Engine {
 
     fn handle(&mut self, ev: Event) {
         match ev {
+            // Handled between frames, so the panel never sees half of one.
+            Event::Quit => std::process::exit(0),
             Event::ConfigChanged => self.apply_config(),
             Event::ReloadMedia => {
                 self.load_media(true);

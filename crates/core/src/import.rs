@@ -127,8 +127,11 @@ fn import_image(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
             let buf = f.into_buffer();
             let (w, h) = buf.dimensions();
             let mut raw = buf.into_raw();
-            if opts.smooth && ext == "gif" && *dithered.get_or_insert_with(|| is_dithered(&raw, w as usize, h as usize)) {
-                undither(&mut raw, w as usize, h as usize);
+            if opts.smooth && ext == "gif" {
+                let strength = *dithered.get_or_insert_with(|| dither_strength(&raw, w as usize, h as usize));
+                if strength > 0.0 {
+                    undither(&mut raw, w as usize, h as usize, strength);
+                }
             }
             let rgb = scaler.scale_rgba(&raw, w, h)?;
             out.push((encode_rgb(&rgb, WIDTH as u16, HEIGHT as u16, opts.quality), ms));
@@ -204,33 +207,48 @@ fn luma(p: &[u8]) -> i32 {
     (p[0] as i32 * 77 + p[1] as i32 * 150 + p[2] as i32 * 29) >> 8
 }
 
+/// How strongly to smooth a GIF frame (colour tolerance for `undither`), 0 = not at all.
+///
 /// Dithering makes many pixels slightly brighter or darker than both of their
 /// horizontal neighbours; flat art, pixel art and smooth photos don't.
-fn is_dithered(rgba: &[u8], w: usize, h: usize) -> bool {
-    if w < 3 || h == 0 {
-        return false;
+fn dither_strength(rgba: &[u8], w: usize, h: usize) -> f32 {
+    const TILE: usize = 16;
+    if w < TILE + 2 || h < TILE {
+        return 0.0;
     }
-    let mut hits = 0usize;
-    for row in rgba.chunks_exact(w * 4) {
-        for x in 1..w - 1 {
-            let l = |x: usize| luma(&row[x * 4..x * 4 + 3]);
-            let (a, b) = (l(x) - l(x - 1), l(x) - l(x + 1));
-            if a.signum() == b.signum() && (4..64).contains(&a.abs()) && (4..64).contains(&b.abs()) {
-                hits += 1;
+    let l = |x: usize, y: usize| luma(&rgba[(y * w + x) * 4..(y * w + x) * 4 + 3]);
+    let (mut hits, mut dotted, mut tiles) = (0, 0, 0);
+    for ty in 0..h / TILE {
+        for tx in 0..(w - 2) / TILE {
+            let mut n = 0;
+            for y in ty * TILE..(ty + 1) * TILE {
+                for x in tx * TILE + 1..(tx + 1) * TILE + 1 {
+                    let (a, b) = (l(x, y) - l(x - 1, y), l(x, y) - l(x + 1, y));
+                    n += (a.signum() == b.signum() && (4..64).contains(&a.abs()) && (4..64).contains(&b.abs())) as usize;
+                }
             }
+            hits += n;
+            tiles += 1;
+            dotted += (n * 100 > TILE * TILE * 15) as usize;
         }
     }
-    hits * 100 > (w - 2) * h * 15
+    if hits * 100 > tiles * TILE * TILE * 25 {
+        28.0 // dots everywhere, e.g. a photo squeezed into 256 colours
+    } else if dotted * 10 > tiles {
+        10.0 // faint dots in some areas: be gentle so the artwork stays crisp
+    } else {
+        0.0
+    }
 }
 
 /// Average out dither dots while keeping real edges: a joint bilateral filter
 /// whose range weights come from a blurred copy of the frame, where the dots
 /// are already gone but edges between objects remain.
-fn undither(rgba: &mut Vec<u8>, w: usize, h: usize) {
+fn undither(rgba: &mut Vec<u8>, w: usize, h: usize, tolerance: f32) {
     const R: i32 = 3;
     let gauss = |sigma: f32| move |dx: i32, dy: i32| (-((dx * dx + dy * dy) as f32) / (2.0 * sigma * sigma)).exp();
     // Range weight by squared colour distance / 64.
-    let range: Vec<f32> = (0..256).map(|i| (-(i as f32 * 64.0) / (2.0 * 28.0 * 28.0)).exp()).collect();
+    let range: Vec<f32> = (0..256).map(|i| (-(i as f32 * 64.0) / (2.0 * tolerance * tolerance)).exp()).collect();
     let filter = |src: &[u8], guide: Option<&[u8]>, space: &dyn Fn(i32, i32) -> f32| {
         let taps: Vec<(i32, i32, f32)> = (-R..=R).flat_map(|dy| (-R..=R).map(move |dx| (dx, dy))).map(|(dx, dy)| (dx, dy, space(dx, dy))).collect();
         let mut out = src.to_vec();
@@ -261,7 +279,9 @@ fn undither(rgba: &mut Vec<u8>, w: usize, h: usize) {
         }
         out
     };
-    let guide = filter(rgba, None, &gauss(1.2));
+    // Faint dots differ less than real detail does, so the frame can guide itself;
+    // heavy dots need the blurred guide (which costs some 1–2 px detail).
+    let guide = if tolerance < 20.0 { rgba.clone() } else { filter(rgba, None, &gauss(1.2)) };
     *rgba = filter(rgba, Some(&guide), &gauss(1.6));
 }
 
@@ -328,8 +348,9 @@ mod tests {
     fn dither_is_detected_and_removed() {
         // Left half 100±15, right half 200±15 in a checkerboard.
         let mut px = picture(|x, y| (if x < 32 { 100 } else { 200 }) + if (x + y) % 2 == 0 { 15 } else { 0 });
-        assert!(is_dithered(&px, 64, 64));
-        undither(&mut px, 64, 64);
+        let strength = dither_strength(&px, 64, 64);
+        assert_eq!(strength, 28.0);
+        undither(&mut px, 64, 64, strength);
         let at = |x: usize, y: usize| px[(y * 64 + x) * 4] as i32;
         assert!((at(10, 30) - at(11, 30)).abs() <= 4, "dots remain");
         assert!(at(34, 30) - at(29, 30) > 70, "edge was blurred away");
@@ -337,7 +358,7 @@ mod tests {
 
     #[test]
     fn clean_art_is_left_alone() {
-        assert!(!is_dithered(&picture(|x, y| if (x / 4 + y / 4) % 2 == 0 { 30 } else { 220 }), 64, 64));
-        assert!(!is_dithered(&picture(|x, _| (x * 4) as u8), 64, 64));
+        assert_eq!(dither_strength(&picture(|x, y| if (x / 4 + y / 4) % 2 == 0 { 30 } else { 220 }), 64, 64), 0.0);
+        assert_eq!(dither_strength(&picture(|x, _| (x * 4) as u8), 64, 64), 0.0);
     }
 }

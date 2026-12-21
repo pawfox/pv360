@@ -79,11 +79,30 @@ fn main() {
 
     let shared = Arc::new(engine::Shared::new(cfg));
     let (tx, rx) = std::sync::mpsc::channel();
+    quit_on_signal(tx.clone());
     if let Err(e) = server::spawn(shared.clone(), tx) {
         log::error!("{e}");
         std::process::exit(1);
     }
     engine::Engine::new(shared, rx, dry_run).run();
+}
+
+/// Turn SIGTERM/SIGINT into an engine event. Being killed mid-frame would leave
+/// the panel waiting for the rest of it. Call before starting other threads so
+/// they inherit the signal mask.
+fn quit_on_signal(tx: std::sync::mpsc::Sender<engine::Event>) {
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    std::thread::spawn(move || {
+        let mut sig = 0;
+        unsafe { libc::sigwait(&set, &mut sig) };
+        let _ = tx.send(engine::Event::Quit);
+    });
 }
 
 fn render_once(cfg: &Config, out: &std::path::Path) {

@@ -76,6 +76,14 @@ impl Panel {
                 Err(e) => last_err = e,
             }
         }
+        // If a previous run died halfway through a frame, the firmware is still
+        // waiting for the rest of it and swallows our handshakes. A USB reset
+        // puts it back in a known state for the next attempt.
+        drop((out, inp, iface));
+        match dev.reset().wait() {
+            Ok(()) => log::info!("panel did not answer; reset its USB connection"),
+            Err(e) => log::warn!("panel did not answer and USB reset failed: {e}"),
+        }
         Err(format!("handshake failed: {last_err}"))
     }
 

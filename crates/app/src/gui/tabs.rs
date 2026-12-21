@@ -19,7 +19,7 @@ fn widget_templates() -> Vec<(&'static str, Widget)> {
     vec![
         ("🕑 Clock", t("{time:%H:%M}", 64.0, FontKind::Bold)),
         ("🕑 Clock with seconds", t("{time:%H:%M:%S}", 48.0, FontKind::Mono)),
-        ("📅 Date", t("{time:%A, %d %B}", 22.0, FontKind::Regular)),
+        ("📅 Date", t("{time:%A, %B %-d}", 22.0, FontKind::Regular)),
         ("🌡 Sensor value", t("{cpu.temp}", 40.0, FontKind::Bold)),
         ("🔤 Label", t("Label", 22.0, FontKind::Bold)),
         (
@@ -69,7 +69,7 @@ const TIME_FORMATS: &[(&str, &str)] = &[
     ("{time:%H:%M:%S}", "with seconds"),
     ("{time:%I:%M %p}", "12-hour clock"),
     ("{time:%A}", "weekday"),
-    ("{time:%d %B %Y}", "date"),
+    ("{time:%B %-d, %Y}", "date"),
     ("{time:%d/%m}", "day/month"),
 ];
 

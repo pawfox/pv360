@@ -71,21 +71,21 @@ pub fn build(name: &str) -> Option<(Background, Vec<Widget>)> {
             gradient("#1a2347", "#070a16", 90.0, true),
             vec![
                 text(240.0, 74.0, "{time:%H:%M}", 68.0, FontKind::Bold, "#ffffff"),
-                text(240.0, 122.0, "{time:%A, %d %B}", 20.0, FontKind::Regular, DIM),
-                temp_thresholds(ring(128.0, 296.0, 92.0, 16.0, "cpu.temp", "{cpu.temp:n}°", 46.0, "#22d3ee", "#a855f7")),
-                text(128.0, 344.0, "CPU", 17.0, FontKind::Bold, DIM),
-                text(128.0, 392.0, "{cpu.usage}", 18.0, FontKind::Regular, "#e2e8f0"),
-                temp_thresholds(ring(352.0, 296.0, 92.0, 16.0, "gpu.temp", "{gpu.temp:n}°", 46.0, "#34d399", "#22d3ee")),
-                text(352.0, 344.0, "GPU", 17.0, FontKind::Bold, DIM),
-                text(352.0, 392.0, "{gpu.usage}", 18.0, FontKind::Regular, "#e2e8f0"),
-                text(240.0, 448.0, "RAM {ram.usage}   ·   NET {net.down}", 16.0, FontKind::Regular, DIM),
+                text(240.0, 122.0, "{time:%A, %B %-d}", 26.0, FontKind::Bold, "#ffffff"),
+                ring(128.0, 296.0, 92.0, 16.0, "cpu.usage", "{cpu.usage}", 46.0, "#22d3ee", "#a855f7"),
+                text(128.0, 344.0, "CPU", 22.0, FontKind::Bold, DIM),
+                text(128.0, 392.0, "{cpu.temp}", 24.0, FontKind::Regular, "#e2e8f0"),
+                ring(352.0, 296.0, 92.0, 16.0, "gpu.usage", "{gpu.usage}", 46.0, "#34d399", "#22d3ee"),
+                text(352.0, 344.0, "GPU", 22.0, FontKind::Bold, DIM),
+                text(352.0, 392.0, "{gpu.temp}", 24.0, FontKind::Regular, "#e2e8f0"),
+                text(240.0, 448.0, "RAM {ram.usage}   ·   NET {net.down}", 21.0, FontKind::Regular, DIM),
             ],
         ),
         "Big Clock" => (
             gradient("#3b0764", "#0f172a", 135.0, false),
             vec![
                 text(240.0, 200.0, "{time:%H:%M}", 150.0, FontKind::Bold, "#ffffff"),
-                text(240.0, 300.0, "{time:%A · %d %B}", 26.0, FontKind::Regular, "#d8b4fe"),
+                text(240.0, 300.0, "{time:%A · %B %-d}", 26.0, FontKind::Regular, "#d8b4fe"),
                 Widget {
                     kind: WidgetKind::Panel,
                     x: 240.0,
@@ -155,7 +155,7 @@ pub fn build(name: &str) -> Option<(Background, Vec<Widget>)> {
                     ..Default::default()
                 },
                 text(240.0, 390.0, "{time:%H:%M}", 56.0, FontKind::Bold, "#ffffff"),
-                text(240.0, 434.0, "CPU {cpu.temp}  ·  GPU {gpu.temp}", 16.0, FontKind::Regular, "#e2e8f0"),
+                text(240.0, 434.0, "CPU {cpu.temp}  ·  GPU {gpu.temp}", 21.0, FontKind::Regular, "#e2e8f0"),
             ],
         ),
         "Minimal" => (
