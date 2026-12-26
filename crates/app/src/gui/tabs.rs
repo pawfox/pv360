@@ -17,8 +17,8 @@ const MEDIA_EXT: &[&str] = &["gif", "png", "jpg", "jpeg", "webp", "bmp", "apng",
 fn widget_templates() -> Vec<(&'static str, Widget)> {
     let t = |text: &str, size: f32, font: FontKind| Widget { kind: WidgetKind::Text, text: text.into(), size, font, ..Default::default() };
     vec![
-        ("🕑 Clock", t("{time:%H:%M}", 64.0, FontKind::Bold)),
-        ("🕑 Clock with seconds", t("{time:%H:%M:%S}", 48.0, FontKind::Mono)),
+        ("🕑 Clock", t("{time:%-I:%M %p}", 64.0, FontKind::Bold)),
+        ("🕑 Clock with seconds", t("{time:%-I:%M:%S %p}", 48.0, FontKind::Mono)),
         ("📅 Date", t("{time:%A, %B %-d}", 22.0, FontKind::Regular)),
         ("🌡 Sensor value", t("{cpu.temp}", 40.0, FontKind::Bold)),
         ("🔤 Label", t("Label", 22.0, FontKind::Bold)),
@@ -65,9 +65,9 @@ fn widget_templates() -> Vec<(&'static str, Widget)> {
 }
 
 const TIME_FORMATS: &[(&str, &str)] = &[
+    ("{time:%-I:%M %p}", "12-hour clock"),
+    ("{time:%-I:%M:%S %p}", "with seconds"),
     ("{time:%H:%M}", "24-hour clock"),
-    ("{time:%H:%M:%S}", "with seconds"),
-    ("{time:%I:%M %p}", "12-hour clock"),
     ("{time:%A}", "weekday"),
     ("{time:%B %-d, %Y}", "date"),
     ("{time:%d/%m}", "day/month"),

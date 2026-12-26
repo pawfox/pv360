@@ -110,7 +110,7 @@ fn parse_placeholder(inner: &str) -> Segment {
         return Segment::Time(fmt.to_string());
     }
     if inner == "time" {
-        return Segment::Time("%H:%M".into());
+        return Segment::Time("%-I:%M %p".into());
     }
     if inner == "date" {
         return Segment::Time("%a %d %b".into());

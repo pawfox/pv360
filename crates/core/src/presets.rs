@@ -70,7 +70,7 @@ pub fn build(name: &str) -> Option<(Background, Vec<Widget>)> {
         "Dashboard" => (
             gradient("#1a2347", "#070a16", 90.0, true),
             vec![
-                text(240.0, 74.0, "{time:%H:%M}", 68.0, FontKind::Bold, "#ffffff"),
+                text(240.0, 74.0, "{time:%-I:%M %p}", 68.0, FontKind::Bold, "#ffffff"),
                 text(240.0, 122.0, "{time:%A, %B %-d}", 26.0, FontKind::Bold, "#ffffff"),
                 ring(128.0, 296.0, 92.0, 16.0, "cpu.usage", "{cpu.usage}", 46.0, "#22d3ee", "#a855f7"),
                 text(128.0, 344.0, "CPU", 22.0, FontKind::Bold, DIM),
@@ -84,7 +84,7 @@ pub fn build(name: &str) -> Option<(Background, Vec<Widget>)> {
         "Big Clock" => (
             gradient("#3b0764", "#0f172a", 135.0, false),
             vec![
-                text(240.0, 200.0, "{time:%H:%M}", 150.0, FontKind::Bold, "#ffffff"),
+                text(240.0, 200.0, "{time:%-I:%M}", 150.0, FontKind::Bold, "#ffffff"),
                 text(240.0, 300.0, "{time:%A · %B %-d}", 26.0, FontKind::Regular, "#d8b4fe"),
                 Widget {
                     kind: WidgetKind::Panel,
@@ -138,7 +138,7 @@ pub fn build(name: &str) -> Option<(Background, Vec<Widget>)> {
                 text(40.0, 260.0, "GPU", 20.0, FontKind::Bold, "#34d399").aligned(Align::Left),
                 text(440.0, 260.0, "{gpu.temp}  {gpu.usage}", 20.0, FontKind::Mono, "#ffffff").aligned(Align::Right),
                 graph(240.0, 360.0, 400.0, 150.0, "gpu.usage", "#34d399", 0.0, 100.0),
-                text(240.0, 458.0, "{time:%H:%M}", 18.0, FontKind::Regular, DIM),
+                text(240.0, 458.0, "{time:%-I:%M %p}", 18.0, FontKind::Regular, DIM),
             ],
         ),
         "Media + Clock" => (
@@ -154,7 +154,7 @@ pub fn build(name: &str) -> Option<(Background, Vec<Widget>)> {
                     track: Rgba(0, 0, 0, 150),
                     ..Default::default()
                 },
-                text(240.0, 390.0, "{time:%H:%M}", 56.0, FontKind::Bold, "#ffffff"),
+                text(240.0, 390.0, "{time:%-I:%M %p}", 56.0, FontKind::Bold, "#ffffff"),
                 text(240.0, 434.0, "CPU {cpu.temp}  ·  GPU {gpu.temp}", 21.0, FontKind::Regular, "#e2e8f0"),
             ],
         ),
@@ -168,7 +168,7 @@ pub fn build(name: &str) -> Option<(Background, Vec<Widget>)> {
                     ..temp_thresholds(ring(240.0, 240.0, 200.0, 6.0, "cpu.temp", "", 20.0, "#ffffff", "#ffffff"))
                 },
                 text(240.0, 225.0, "{cpu.temp:n}°", 140.0, FontKind::Bold, "#ffffff"),
-                text(240.0, 330.0, "{time:%H:%M}", 28.0, FontKind::Regular, "#71717a"),
+                text(240.0, 330.0, "{time:%-I:%M %p}", 28.0, FontKind::Regular, "#71717a"),
             ],
         ),
         _ => return None,
