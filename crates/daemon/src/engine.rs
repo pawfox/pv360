@@ -10,6 +10,7 @@
 //! * otherwise → draw + encode one frame (~3–5 ms)
 
 use crate::panel::{self, Panel};
+use crate::port::Port;
 use chrono::{Local, Timelike};
 use pv360_core::config::{BackgroundKind, Config, NightAction};
 use pv360_core::ipc::Status;
@@ -99,6 +100,11 @@ fn night_active(cfg: &Config) -> bool {
 const PREPARED_BUDGET: usize = 24 << 20;
 /// How often a pulsing alert is redrawn.
 const PULSE_MS: u64 = 80;
+/// How long a display without a backlight shows black before its port is switched
+/// off, so that flicking "off" and "on" again doesn't restart it.
+const DARK_AFTER: Duration = Duration::from_millis(1500);
+/// How long it may take to start up again before that counts as an error.
+const WAKE_TIME: Duration = Duration::from_secs(15);
 
 pub struct Engine {
     display: Display,
@@ -117,6 +123,14 @@ pub struct Engine {
     rescue: bool,
     /// Backlight level this connection was last set to.
     backlight: Option<u8>,
+    /// The display is off and this, its USB port, is too.
+    dark: Option<Port>,
+    /// Since when it has been showing black because it is off.
+    black_since: Option<Instant>,
+    /// Why "off" is only a black picture.
+    dark_error: Option<String>,
+    /// Its port was just switched on; until then it may be missing.
+    waking_until: Instant,
     media: Option<(String, MediaPack)>,
     media_idx: usize,
     next_media: Instant,
@@ -164,6 +178,10 @@ impl Engine {
             next_connect: now,
             rescue: false,
             backlight: None,
+            dark: None,
+            black_since: None,
+            dark_error: None,
+            waking_until: now,
             media: None,
             media_idx: 0,
             next_media: now,
@@ -186,6 +204,9 @@ impl Engine {
             started: now,
             next_config_check: now + Duration::from_secs(2),
         };
+        if e.dry_run.is_none() {
+            e.dark = panel::left_off(e.display);
+        }
         e.load_media(false);
         e
     }
@@ -295,7 +316,12 @@ impl Engine {
     fn handle(&mut self, ev: Event) {
         match ev {
             Event::Quit => {}
-            Event::ConfigChanged => self.apply_config(),
+            Event::ConfigChanged => {
+                self.apply_config();
+                if self.dark.is_some() {
+                    self.next_connect = Instant::now();
+                }
+            }
             Event::ReloadMedia => {
                 self.load_media(true);
                 self.last_key = None;
@@ -304,6 +330,7 @@ impl Engine {
                 self.panel = None;
                 self.next_connect = Instant::now();
                 self.rescue = true;
+                self.dark_error = None;
             }
             Event::SensorsWanted => self.publish_sensors(),
         }
@@ -322,7 +349,7 @@ impl Engine {
         let now = Instant::now();
         if self.offline() {
             let mut d = self.next_connect.min(self.next_config_check);
-            if *self.shared.sensors_wanted_until.lock().unwrap() > now {
+            if *self.shared.sensors_wanted_until.lock().unwrap() > now || self.keeps_history() {
                 d = d.min(self.next_sample);
             }
             return d.max(now + Duration::from_millis(1));
@@ -345,6 +372,102 @@ impl Engine {
         self.cfg.screen_on && !(night_active(&self.cfg) && self.cfg.night.action == NightAction::Off)
     }
 
+    /// While the display is off its graphs go on, to be complete when it comes back.
+    fn keeps_history(&self) -> bool {
+        self.dark.is_some() && !self.scene.needs.graphs.is_empty()
+    }
+
+    /// Switch the port back on if the display is wanted again. False while there is
+    /// no point in connecting.
+    fn wake(&mut self, now: Instant) -> bool {
+        let Some(port) = &self.dark else { return true };
+        if !self.content_on() {
+            // It may still turn up, for example plugged in elsewhere. Then connect
+            // to switch that port off as well.
+            return panel::present(self.display, &self.cfg);
+        }
+        match port.switch(true) {
+            Ok(()) => {
+                log::info!("{}: USB port switched on", self.display);
+                self.dark = None;
+                self.waking_until = now + WAKE_TIME;
+                true
+            }
+            Err(e) => {
+                self.set_error(Some(format!("can't turn the display back on: {e}")));
+                false
+            }
+        }
+    }
+
+    /// Black isn't dark on an LCD. If the display has no backlight to turn off,
+    /// switch off its USB port once it has shown black for a moment.
+    fn darken(&mut self, now: Instant) {
+        if self.content_on() {
+            self.black_since = None;
+            self.dark_error = None;
+            return;
+        }
+        let since = *self.black_since.get_or_insert(now);
+        if self.dark_error.is_some() || now.duration_since(since) < DARK_AFTER {
+            return;
+        }
+        let Some(port) = self.panel.as_ref().and_then(|p| p.port()) else { return };
+        let done = port.and_then(|port| {
+            // Keep the connection if it can't be done.
+            port.check()?;
+            self.panel = None;
+            port.switch(false)?;
+            Ok(port)
+        });
+        match done {
+            Ok(port) => {
+                log::info!("{}: off, USB port switched off", self.display);
+                self.dark = Some(port);
+                self.black_since = None;
+                self.sends.clear();
+                self.set_error(None);
+            }
+            Err(e) => {
+                let e = format!("off is only a black picture: {e}");
+                log::warn!("{}: {e}", self.display);
+                self.dark_error = Some(e);
+            }
+        }
+        self.next_connect = now;
+    }
+
+    fn connect(&mut self, now: Instant) {
+        match panel::open(self.display, &self.cfg, self.rescue) {
+            Ok(p) => {
+                self.panel = Some(p);
+                self.dark = None;
+                self.rescue = false;
+                self.backlight = None;
+                self.set_error(None);
+                self.last_key = None;
+            }
+            Err(_) if now < self.waking_until => self.next_connect = now + Duration::from_millis(500),
+            Err(e) => {
+                self.set_error(Some(e));
+                self.next_connect = now + Duration::from_secs(2);
+            }
+        }
+    }
+
+    fn sample(&mut self, now: Instant, all: bool) {
+        let interval = self.cfg.sensor_interval_ms as u64;
+        self.next_sample = now + Duration::from_millis(ms_to_boundary(interval.max(250)));
+        if all {
+            self.publish_sensors();
+        } else {
+            self.sensors.sample(&self.scene.needs.sensors);
+        }
+        if !self.scene.needs.graphs.is_empty() {
+            self.sensors.record_history(&self.scene.needs.graphs);
+        }
+    }
+
     fn step(&mut self) {
         let now = Instant::now();
 
@@ -355,18 +478,10 @@ impl Engine {
 
         // Connect / reconnect.
         if self.offline() && now >= self.next_connect {
-            match panel::open(self.display, &self.cfg, self.rescue) {
-                Ok(p) => {
-                    self.panel = Some(p);
-                    self.rescue = false;
-                    self.backlight = None;
-                    self.set_error(None);
-                    self.last_key = None;
-                }
-                Err(e) => {
-                    self.set_error(Some(e));
-                    self.next_connect = now + Duration::from_secs(2);
-                }
+            if !self.wake(now) {
+                self.next_connect = now + Duration::from_secs(2);
+            } else {
+                self.connect(now);
             }
         }
 
@@ -374,24 +489,14 @@ impl Engine {
         let wanted_all = *self.shared.sensors_wanted_until.lock().unwrap() > now;
         if self.offline() {
             // No panel: draw nothing, only keep the editor's sensor list fresh.
-            if wanted_all && now >= self.next_sample {
-                self.next_sample = now + Duration::from_secs(1);
-                self.publish_sensors();
+            if now >= self.next_sample && (wanted_all || self.keeps_history()) {
+                self.sample(now, wanted_all);
             }
             self.update_status(night_active(&self.cfg));
             return;
         }
         if now >= self.next_sample {
-            let interval = self.cfg.sensor_interval_ms as u64;
-            self.next_sample = now + Duration::from_millis(ms_to_boundary(interval.max(250)));
-            if wanted_all {
-                self.publish_sensors();
-            } else {
-                self.sensors.sample(&self.scene.needs.sensors);
-            }
-            if !self.scene.needs.graphs.is_empty() {
-                self.sensors.record_history(&self.scene.needs.graphs);
-            }
+            self.sample(now, wanted_all);
         }
 
         // Alert with 2-unit hysteresis so it doesn't flicker at the threshold.
@@ -453,6 +558,7 @@ impl Engine {
                 }
             }
         }
+        self.darken(now);
         self.update_status(night);
     }
 
@@ -601,6 +707,7 @@ impl Engine {
             s.connected = true;
             p.describe(&mut s);
         }
+        s.dark = self.dark.is_some();
         s.dry_run = self.dry_run.is_some();
         s.fps = if self.sends.len() > 1 {
             let span = self.sends.back().unwrap().duration_since(*self.sends.front().unwrap()).as_secs_f32();
@@ -610,11 +717,145 @@ impl Engine {
         };
         s.frames_sent = self.frames_sent;
         s.last_frame_bytes = self.last_jpeg.as_ref().map_or(0, |j| j.len() as u32);
-        s.last_error = self.last_error.clone().or_else(|| self.media_error.clone());
+        s.last_error = self.last_error.clone().or_else(|| self.dark_error.clone()).or_else(|| self.media_error.clone());
         s.uptime_s = self.started.elapsed().as_secs();
         s.night_active = night;
         s.alert_active = self.alert_on;
         s.media_frames = self.media.as_ref().map_or(0, |(_, p)| p.len());
         *self.shared.status.lock().unwrap() = s;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panel::fake::{HARDWARE, Hardware};
+
+    struct Rig {
+        engine: Engine,
+        disable: PathBuf,
+        _tx: std::sync::mpsc::Sender<Event>,
+    }
+
+    impl Rig {
+        fn new(name: &str, port: &str, hardware: Hardware, set: impl FnOnce(&mut Config)) -> Rig {
+            let disable = std::env::temp_dir().join(format!("pv360-{name}-{}", std::process::id()));
+            std::fs::write(&disable, port).unwrap();
+            HARDWARE.set(Hardware { disable: disable.clone(), ..hardware });
+            let mut cfg = Config::default_for(Display::Cooler);
+            cfg.background.kind = BackgroundKind::Color;
+            set(&mut cfg);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut engine = Engine::new(Arc::new(Shared::new(cfg)), rx, None);
+            // Leave the settings of whoever runs the tests alone.
+            engine.next_config_check = Instant::now() + Duration::from_secs(3600);
+            Rig { engine, disable, _tx: tx }
+        }
+
+        fn set(&mut self, f: impl FnOnce(&mut Config)) {
+            f(&mut self.engine.shared.config.lock().unwrap());
+            self.engine.handle(Event::ConfigChanged);
+        }
+
+        /// Run like `Engine::run` does.
+        fn run(&mut self, ms: u64) -> Status {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                self.engine.step();
+                std::thread::sleep(self.engine.next_deadline().min(end).saturating_duration_since(Instant::now()));
+            }
+            self.engine.shared.status.lock().unwrap().clone()
+        }
+
+        fn port_is_off(&self) -> bool {
+            std::fs::read_to_string(&self.disable).unwrap().trim() == "1"
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.disable);
+        }
+    }
+
+    fn opened() -> u32 {
+        HARDWARE.with_borrow(|h| h.opened)
+    }
+
+    fn frames() -> usize {
+        HARDWARE.with_borrow(|h| h.frames.len())
+    }
+
+    #[test]
+    fn off_switches_the_port_off_and_on_brings_the_picture_back() {
+        let mut r = Rig::new("off-on", "0", Hardware { start_up: Duration::from_millis(700), ..Hardware::default() }, |_| {});
+        assert!(r.run(2300).connected);
+
+        // A quick off and on is only a black picture.
+        r.set(|c| c.screen_on = false);
+        r.run(500);
+        r.set(|c| c.screen_on = true);
+        assert!(r.run(1800).connected && !r.port_is_off());
+        assert_eq!(opened(), 1);
+
+        r.set(|c| c.screen_on = false);
+        let s = r.run(2200);
+        assert!(s.dark && !s.connected && r.port_is_off());
+        assert_eq!((s.last_error, s.fps), (None, 0.0));
+        // The editor's preview is black as well.
+        let black = r.engine.black.clone().unwrap();
+        assert_eq!(*r.engine.shared.preview.lock().unwrap().0, *black);
+        let sent = frames();
+        r.run(2500);
+        assert_eq!((frames(), opened()), (sent, 1), "it is left alone while it is off");
+
+        r.set(|c| c.screen_on = true);
+        let s = r.run(300);
+        assert!(!r.port_is_off() && !s.dark && !s.connected);
+        assert_eq!(s.last_error, None, "starting up is no error");
+        let s = r.run(1500);
+        assert!(s.connected && frames() > sent);
+        assert_ne!(*r.engine.shared.preview.lock().unwrap().0, *black);
+    }
+
+    #[test]
+    fn night_mode_uses_the_port_too() {
+        let mut r = Rig::new("night", "0", Hardware::default(), |c| {
+            c.night.enabled = true;
+            c.night.action = NightAction::Off;
+            (c.night.start, c.night.end) = ("00:00".into(), "23:59".into());
+        });
+        // Not for the one minute a day this night doesn't cover.
+        if night_active(&r.engine.cfg) {
+            assert!(r.run(2200).dark && r.port_is_off());
+            r.set(|c| c.night.action = NightAction::Dim);
+            assert!(r.run(600).connected && !r.port_is_off());
+        }
+    }
+
+    #[test]
+    fn a_new_daemon_takes_over_a_port_that_is_off() {
+        let mut r = Rig::new("left-on", "1", Hardware::default(), |_| {});
+        assert!(r.run(700).connected && !r.port_is_off(), "it should be on, so it is switched on");
+        let mut r = Rig::new("left-off", "1", Hardware::default(), |c| c.screen_on = false);
+        let s = r.run(700);
+        assert!(s.dark && r.port_is_off());
+        assert_eq!((s.last_error, opened()), (None, 0));
+
+        // Something else switches it on: off again.
+        std::fs::write(&r.disable, "0").unwrap();
+        assert!(r.run(4500).dark && r.port_is_off());
+        assert_eq!(opened(), 1);
+    }
+
+    #[test]
+    fn without_a_switch_off_is_black_and_says_why() {
+        let mut r = Rig::new("no-switch", "0", Hardware { no_switch: true, ..Hardware::default() }, |c| c.screen_on = false);
+        let s = r.run(2500);
+        assert!(s.connected && !s.dark && !r.port_is_off());
+        assert_eq!(s.last_error.as_deref(), Some("off is only a black picture: no switch"));
+        assert_eq!(opened(), 1, "the connection is kept");
+        r.set(|c| c.screen_on = true);
+        assert_eq!(r.run(300).last_error, None);
     }
 }

@@ -176,6 +176,7 @@ impl Editor {
                 let model = s.model.clone().unwrap_or_default();
                 (style::OK, if self.display.is_cooler() { format!("{model}  ·  PM {} / SUB {}", s.pm.unwrap_or(0), s.sub.unwrap_or(0)) } else { model })
             }
+            Some(s) if s.dark => (style::MUTED, "Off".into()),
             Some(s) if s.dry_run => (style::WARN, "Dry run (no USB)".into()),
             Some(_) => (style::WARN, "Not connected".into()),
             None => (style::WARN, "Not driven by this pv360d".into()),

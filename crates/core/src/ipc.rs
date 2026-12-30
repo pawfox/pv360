@@ -65,6 +65,10 @@ pub struct Status {
     pub usb_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<String>,
+    /// It is off, and not just black: its USB port is switched off. `connected` is
+    /// false then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dark: bool,
     pub dry_run: bool,
     /// Frames per second actually pushed to the panel (incl. keepalives).
     pub fps: f32,

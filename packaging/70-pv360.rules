@@ -4,6 +4,9 @@
 
 # Thermalright Peerless Vision 360 LCD (ChiZhu Tech USB display, 87ad:70db).
 SUBSYSTEM=="usb", ATTRS{idVendor}=="87ad", ATTRS{idProduct}=="70db", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="pv360d.service"
+# Turning it off means switching off its USB port. install.sh puts your user id in
+# place of "root", which hands you the switch of this one port.
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="87ad", ATTR{idProduct}=="70db", TEST=="port/disable", RUN+="/bin/chown root %S%p/port/disable"
 
 # YEAH MAGIC 9.16" screen (5548:1011) and its twins (HOTSPOTEK D92). Other brands
 # have USB ids of their own, so go by the maker's name as well. The same maker's

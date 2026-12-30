@@ -7,6 +7,10 @@ PURGE=0
 [ "${1:-}" = "--purge" ] && PURGE=1
 
 systemctl --user disable --now pv360d.service 2>/dev/null || true
+# If the cooler's screen was off, its USB port still is. Ours is the one we own.
+for f in /sys/bus/usb/devices/usb*/*-0:1.0/usb*-port*/disable; do
+    if [ -O "$f" ] && [ "$(id -u)" != 0 ] && [ "$(cat "$f")" = 1 ]; then echo 0 > "$f" || true; fi
+done
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/pv360d.service"
 systemctl --user daemon-reload || true
 rm -f "$PREFIX/bin/pv360d" "$PREFIX/bin/pv360" \

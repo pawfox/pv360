@@ -5,6 +5,7 @@
 mod bar;
 mod engine;
 mod panel;
+mod port;
 mod server;
 mod usb;
 

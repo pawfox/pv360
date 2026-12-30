@@ -45,13 +45,16 @@ sed "s|%h/.local/bin|$PREFIX/bin|" packaging/pv360d.service > "$UNIT_DIR/pv360d.
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$PREFIX/share/applications" || true
 
 if [ "$UDEV" = 1 ]; then
-    if [ -f /etc/udev/rules.d/70-pv360.rules ] && cmp -s packaging/70-pv360.rules /etc/udev/rules.d/70-pv360.rules; then
+    RULES="$(mktemp)"
+    trap 'rm -f "$RULES"' EXIT
+    sed "s|/bin/chown root |/bin/chown $(id -u) |" packaging/70-pv360.rules > "$RULES"
+    if [ -f /etc/udev/rules.d/70-pv360.rules ] && cmp -s "$RULES" /etc/udev/rules.d/70-pv360.rules; then
         step "udev rules already installed"
     else
         step "Installing the udev rules (needs sudo) so you can use the displays without root"
-        sudo install -Dm644 packaging/70-pv360.rules /etc/udev/rules.d/70-pv360.rules
+        sudo install -Dm644 "$RULES" /etc/udev/rules.d/70-pv360.rules
         sudo udevadm control --reload
-        sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=87ad || true
+        sudo udevadm trigger --settle --subsystem-match=usb --attr-match=idVendor=87ad || true
         sudo udevadm trigger --subsystem-match=hidraw || true
     fi
 fi
