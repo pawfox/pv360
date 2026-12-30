@@ -65,6 +65,9 @@ pv360 has two parts:
   * Every hwmon sensor on the system, such as motherboard temps and fan or
     pump RPM if your board's driver exposes them.
 * **Night mode:** dim or turn off the screen between two times.
+* **Off is dark:** pv360 switches off the cooler's USB port, because its
+  backlight would shine through a black picture. The pump and fans don't use that
+  port. Turning the screen back on takes a few seconds.
 * **Temperature alert:** the screen edge glows or pulses when a sensor crosses
   a threshold. Hysteresis keeps it from flickering.
 * **Display settings:** brightness, rotation (0/90/180/270), °C/°F, JPEG
@@ -95,7 +98,8 @@ The script does five things:
    generic build.
 2. It installs `pv360d`, `pv360`, a desktop entry and an icon into `~/.local`.
 3. It installs udev rules (asks for sudo). They let your user talk to the
-   displays without root and start the service when one is plugged in.
+   displays without root, switch off the cooler's USB port, and start the service
+   when a display is plugged in.
 4. It enables and starts `pv360d.service` as a systemd user service.
 5. It finishes by running `pv360 status`.
 
@@ -302,6 +306,11 @@ journalctl --user -u pv360d -f
   ```
 
   If it isn't, check the internal USB header connection.
+* **The cooler shows a glowing black picture when it is off**: `pv360 status` says
+  why. Usually the udev rules are from an older version: run `./install.sh` again.
+  Behind an internal USB hub, black is the best pv360 can do.
+* **The cooler stays off without pv360**: its USB port stays off until pv360 or a
+  reboot switches it on again. `./uninstall.sh` does that too.
 * **The screen stays on the Thermalright logo**: run `pv360 status` and note
   the `PM`/`SUB` numbers. These identify the panel variant. Open an issue with
   them and the log. Known Peerless Vision values are 4/5, 4/7, 22/1 and 22/5.
@@ -355,6 +364,11 @@ The panel uses vendor interface 0 with bulk endpoints `0x01` (out) and
    packet when the size is a multiple of 512.
 3. **Keepalive.** The panel falls back to its logo when frames stop, so the
    last frame is re-sent every 500 ms. This is configurable.
+4. **Off.** The firmware has commands for the backlight and other settings, but
+   nobody knows their format, and Thermalright's own software doesn't use them.
+   **Don't guess:** [one owner's panel](https://github.com/Lexonight1/thermalright-trcc-linux/issues/354)
+   went dark for good. pv360 writes to the USB port's `disable` file in sysfs
+   instead.
 
 ### YEAH MAGIC screen
 

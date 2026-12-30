@@ -84,6 +84,7 @@ fn print_display(d: Display, s: &Status) {
     let what = match &s.model {
         Some(m) if d.is_cooler() => format!("{m} (PM {} / SUB {})", s.pm.unwrap_or(0), s.sub.unwrap_or(0)),
         Some(m) => format!("{m} ({}, firmware {})", s.usb_id.as_deref().unwrap_or("?"), s.firmware.as_deref().unwrap_or("unknown")),
+        None if s.dark => "off (its USB port is switched off)".into(),
         None if s.dry_run => "dry run (no USB)".into(),
         None => "not connected".into(),
     };

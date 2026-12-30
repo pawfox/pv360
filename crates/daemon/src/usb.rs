@@ -1,5 +1,6 @@
 //! USB transport for the `87AD:70DB` panel, in pure Rust (nusb, no libusb).
 
+use crate::port::Port;
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, In, Out};
 use nusb::{Endpoint, MaybeFuture};
@@ -13,6 +14,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(3000);
 pub struct Panel {
     out: Endpoint<Bulk, Out>,
     info: PanelInfo,
+    port: Result<Port, String>,
     /// Reusable transfer buffers (one per 16 KiB chunk).
     pool: Vec<Buffer>,
     frame: Vec<u8>,
@@ -33,6 +35,7 @@ impl Panel {
             .map_err(|e| format!("USB enumeration failed: {e}"))?
             .find(|d| d.vendor_id() == protocol::VID && d.product_id() == protocol::PID)
             .ok_or_else(|| "panel not found (87ad:70db is not on the USB bus)".to_string())?;
+        let port = Port::of(di.sysfs_path());
         let dev = di.open().wait().map_err(|e| {
             if e.kind() == nusb::ErrorKind::PermissionDenied {
                 "permission denied opening 87ad:70db — install the udev rule (see README) and replug the cooler".to_string()
@@ -72,7 +75,7 @@ impl Panel {
                     if !info.is_supported() {
                         return Err(format!("PM={} SUB={} is not a 480×480 panel; this build only drives the Peerless Vision 360 family", info.pm, info.sub));
                     }
-                    return Ok(Panel { out, info, pool: Vec::new(), frame: Vec::with_capacity(128 * 1024), _iface: iface, _dev: dev });
+                    return Ok(Panel { out, info, port, pool: Vec::new(), frame: Vec::with_capacity(128 * 1024), _iface: iface, _dev: dev });
                 }
                 Err(e) => last_err = e,
             }
@@ -133,6 +136,10 @@ impl crate::panel::Panel for Panel {
             c.status.map_err(|e| format!("ZLP: {e}"))?;
         }
         Ok(())
+    }
+
+    fn port(&self) -> Option<Result<Port, String>> {
+        Some(self.port.clone())
     }
 
     fn describe(&self, s: &mut Status) {
