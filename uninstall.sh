@@ -14,9 +14,11 @@ rm -f "$PREFIX/bin/pv360d" "$PREFIX/bin/pv360" \
       "$PREFIX/share/icons/hicolor/scalable/apps/pv360.svg"
 rm -rf "$PREFIX/share/doc/pv360"
 
-if [ -f /etc/udev/rules.d/70-pv360.rules ]; then
-    echo "Removing the udev rule (needs sudo)…"
-    sudo rm -f /etc/udev/rules.d/70-pv360.rules
+# The second one only exists if “pv360 screen use” suggested it.
+RULES=(/etc/udev/rules.d/70-pv360.rules /etc/udev/rules.d/70-pv360-screen.rules)
+if [ -f "${RULES[0]}" ] || [ -f "${RULES[1]}" ]; then
+    echo "Removing the udev rules (needs sudo)…"
+    sudo rm -f "${RULES[@]}"
     sudo udevadm control --reload
 fi
 

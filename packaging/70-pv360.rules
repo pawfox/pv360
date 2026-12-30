@@ -1,5 +1,17 @@
-# Thermalright Peerless Vision 360 LCD (ChiZhu Tech USB display, 87ad:70db).
-# Lets the logged-in user drive the screen without root, and starts the
-# pv360d user service when the cooler appears.
+# Lets the logged-in user drive the displays without root, and starts the
+# pv360d user service when one of them appears.
 # Must sort before 73-seat-late.rules for the uaccess tag to take effect.
+
+# Thermalright Peerless Vision 360 LCD (ChiZhu Tech USB display, 87ad:70db).
 SUBSYSTEM=="usb", ATTRS{idVendor}=="87ad", ATTRS{idProduct}=="70db", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="pv360d.service"
+
+# YEAH MAGIC 9.16" screen (5548:1011) and its twins (HOTSPOTEK D92). Other brands
+# have USB ids of their own, so go by the maker's name as well. The same maker's
+# keypads have a second interface that is a keyboard (protocol 01): keep out of
+# that one.
+SUBSYSTEM=="hidraw", ATTRS{manufacturer}=="HOTSPOTEK*", ENV{.PV360}="maybe"
+SUBSYSTEM=="hidraw", ENV{.PV360}=="maybe", ATTRS{bInterfaceProtocol}=="00", ENV{.PV360}="yes"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2100", ATTRS{idProduct}=="0006", ENV{.PV360}="yes"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="5548", ATTRS{idProduct}=="1011", ENV{.PV360}="yes"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1800", ATTRS{idProduct}=="3012", ENV{.PV360}="yes"
+SUBSYSTEM=="hidraw", ENV{.PV360}=="yes", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="pv360d.service"

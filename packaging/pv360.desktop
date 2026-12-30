@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=PV360
-GenericName=Cooler LCD editor
-Comment=Design what the Peerless Vision 360 screen shows
+GenericName=Cooler LCD and side screen editor
+Comment=Design what the Peerless Vision 360 and the YEAH MAGIC screen show
 Exec=pv360
 Icon=pv360
 Terminal=false
 Categories=Settings;HardwareSettings;
-Keywords=thermalright;aio;cooler;lcd;screen;
+Keywords=thermalright;aio;cooler;lcd;screen;yeah magic;d92;
 StartupWMClass=pv360

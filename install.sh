@@ -2,7 +2,7 @@
 # Build and install pv360 for the current user.
 #
 #   ./install.sh            build, install to ~/.local, set up udev + service
-#   ./install.sh --no-udev  skip the (sudo) udev rule
+#   ./install.sh --no-udev  skip the (sudo) udev rules
 #   PORTABLE=1 ./install.sh build for any x86-64 CPU instead of this one
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -46,12 +46,13 @@ command -v update-desktop-database >/dev/null && update-desktop-database -q "$PR
 
 if [ "$UDEV" = 1 ]; then
     if [ -f /etc/udev/rules.d/70-pv360.rules ] && cmp -s packaging/70-pv360.rules /etc/udev/rules.d/70-pv360.rules; then
-        step "udev rule already installed"
+        step "udev rules already installed"
     else
-        step "Installing the udev rule (needs sudo) so you can use the screen without root"
+        step "Installing the udev rules (needs sudo) so you can use the displays without root"
         sudo install -Dm644 packaging/70-pv360.rules /etc/udev/rules.d/70-pv360.rules
         sudo udevadm control --reload
         sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=87ad || true
+        sudo udevadm trigger --subsystem-match=hidraw || true
     fi
 fi
 

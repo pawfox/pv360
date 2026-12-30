@@ -1,9 +1,10 @@
-//! Unix-socket server: one thread per client, JSON lines.
+//! Unix-socket server: one thread per client, JSON lines. One socket serves both
+//! displays; each request goes to the engine it is addressed to.
 
 use crate::engine::{Event, Shared, config_mtime};
 use base64::Engine as _;
 use pv360_core::ipc::{Request, Response};
-use pv360_core::paths;
+use pv360_core::{Display, paths};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -11,7 +12,13 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<()> {
+/// The server's end of an engine.
+pub struct Link {
+    pub shared: Arc<Shared>,
+    pub tx: Sender<Event>,
+}
+
+pub fn spawn(links: Vec<Link>) -> std::io::Result<()> {
     let path = paths::socket_path();
     if path.exists() {
         if UnixStream::connect(&path).is_ok() {
@@ -25,12 +32,13 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     log::info!("listening on {}", path.display());
+    let links: Arc<[Link]> = links.into();
     let cpu = Arc::new(Mutex::new(CpuMeter::default()));
     std::thread::Builder::new().name("ipc".into()).stack_size(256 * 1024).spawn(move || {
         for conn in listener.incoming().flatten() {
-            let (shared, tx, cpu) = (shared.clone(), tx.clone(), cpu.clone());
+            let (links, cpu) = (links.clone(), cpu.clone());
             let _ = std::thread::Builder::new().name("client".into()).stack_size(256 * 1024).spawn(move || {
-                if let Err(e) = serve(conn, &shared, &tx, &cpu) {
+                if let Err(e) = serve(conn, &links, &cpu) {
                     log::debug!("client: {e}");
                 }
             });
@@ -39,7 +47,7 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn serve(conn: UnixStream, shared: &Shared, tx: &Sender<Event>, cpu: &Mutex<CpuMeter>) -> std::io::Result<()> {
+fn serve(conn: UnixStream, links: &[Link], cpu: &Mutex<CpuMeter>) -> std::io::Result<()> {
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut writer = conn;
     let mut line = String::new();
@@ -49,7 +57,7 @@ fn serve(conn: UnixStream, shared: &Shared, tx: &Sender<Event>, cpu: &Mutex<CpuM
             return Ok(());
         }
         let resp = match serde_json::from_str::<Request>(&line) {
-            Ok(req) => handle(req, shared, tx, cpu),
+            Ok(req) => route(req, links, cpu),
             Err(e) => Response::Error { message: format!("bad request: {e}") },
         };
         let mut out = serde_json::to_vec(&resp).unwrap_or_default();
@@ -58,7 +66,19 @@ fn serve(conn: UnixStream, shared: &Shared, tx: &Sender<Event>, cpu: &Mutex<CpuM
     }
 }
 
-fn handle(req: Request, shared: &Shared, tx: &Sender<Event>, cpu: &Mutex<CpuMeter>) -> Response {
+fn route(req: Request, links: &[Link], cpu: &Mutex<CpuMeter>) -> Response {
+    let (display, req) = match req {
+        Request::Screen { request } => (Display::Screen, *request),
+        r => (Display::Cooler, r),
+    };
+    match links.iter().find(|l| l.shared.display == display) {
+        Some(l) => handle(req, l, cpu),
+        None => Response::Error { message: format!("this pv360d was started without the {display}") },
+    }
+}
+
+fn handle(req: Request, Link { shared, tx }: &Link, cpu: &Mutex<CpuMeter>) -> Response {
+    let display = shared.display;
     match req {
         Request::Ping => Response::Ok,
         Request::Status => {
@@ -70,12 +90,15 @@ fn handle(req: Request, shared: &Shared, tx: &Sender<Event>, cpu: &Mutex<CpuMete
         }
         Request::GetConfig => Response::Config { config: Box::new(shared.config.lock().unwrap().clone()) },
         Request::SetConfig { mut config, save } => {
+            if config.display != display {
+                return Response::Error { message: format!("these settings are for the {}, not the {display}", config.display) };
+            }
             config.sanitize();
             if save {
-                if let Err(e) = config.save(&paths::config_file()) {
+                if let Err(e) = config.save(&paths::config_file(display)) {
                     return Response::Error { message: e };
                 }
-                *shared.config_mtime.lock().unwrap() = config_mtime();
+                *shared.config_mtime.lock().unwrap() = config_mtime(display);
             }
             *shared.config.lock().unwrap() = *config;
             let _ = tx.send(Event::ConfigChanged);
@@ -102,6 +125,7 @@ fn handle(req: Request, shared: &Shared, tx: &Sender<Event>, cpu: &Mutex<CpuMete
             let _ = tx.send(Event::Reconnect);
             Response::Ok
         }
+        Request::Screen { .. } => Response::Error { message: "bad request: a screen request inside another".into() },
     }
 }
 

@@ -1,12 +1,14 @@
-//! The right-hand tabs of the editor.
+//! The tabs of the editor.
 
+use super::editor::{Editor, FileTask, Tab};
+use super::link::Cmd;
 use super::style::{self, section};
-use super::{App, FileTask};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, TextureOptions, Vec2};
 use pv360_core::config::{Align, BackgroundKind, Color2, Config, FontKind, NightAction, Rgba, TempUnit, Widget, WidgetKind};
 use pv360_core::import::Fit;
-use pv360_core::render::{Canvas, Overlay, Scene, codec};
-use pv360_core::{paths, presets};
+use pv360_core::media::MediaPack;
+use pv360_core::render::{Canvas, Overlay, Scene};
+use pv360_core::{Display, paths, presets};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -73,7 +75,30 @@ const TIME_FORMATS: &[(&str, &str)] = &[
     ("{time:%d/%m}", "day/month"),
 ];
 
-impl App {
+impl Editor {
+    /// Put a new widget in the middle of the picture. The bar has finer pixels
+    /// than the cooler's LCD, so everything starts out bigger there.
+    fn add_widget(&mut self, mut w: Widget) {
+        let k = if self.display.is_cooler() { 1.0 } else { 1.6 };
+        for v in [&mut w.size, &mut w.width, &mut w.height, &mut w.radius, &mut w.thickness] {
+            *v = (*v * k).round();
+        }
+        let mid = self.size() / 2.0;
+        (w.x, w.y) = (mid.x, mid.y);
+        self.cfg.widgets.push(w);
+        self.selected = Some(self.cfg.widgets.len() - 1);
+    }
+
+    /// Size of the picture on a thumbnail tile; `side` is that of a square one.
+    fn thumb_size(&self, side: f32) -> Vec2 {
+        let s = self.size();
+        match s.x.total_cmp(&s.y) {
+            std::cmp::Ordering::Equal => Vec2::splat(side),
+            std::cmp::Ordering::Greater => s * (288.0 / s.x),
+            std::cmp::Ordering::Less => s * (72.0 / s.x),
+        }
+    }
+
     fn ensure_sensor_list(&mut self) {
         if self.sensor_list_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.sensor_list = self.sensors.list_all();
@@ -104,8 +129,7 @@ impl App {
             ui.menu_button(RichText::new("➕ Add widget").font(style::bold(14.0)), |ui| {
                 for (name, w) in widget_templates() {
                     if ui.button(name).clicked() {
-                        self.cfg.widgets.push(w);
-                        self.selected = Some(self.cfg.widgets.len() - 1);
+                        self.add_widget(w);
                         ui.close();
                     }
                 }
@@ -182,6 +206,7 @@ impl App {
         ui.add_space(8.0);
         section(ui, "Properties");
         let mut w = self.cfg.widgets[sel].clone();
+        let size = self.size();
         style::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Grid::new("props").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
@@ -200,10 +225,10 @@ impl App {
 
                 ui.label("Position");
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut w.x).range(-200.0..=680.0).prefix("x ").speed(1.0));
-                    ui.add(egui::DragValue::new(&mut w.y).range(-200.0..=680.0).prefix("y ").speed(1.0));
+                    ui.add(egui::DragValue::new(&mut w.x).range(-200.0..=size.x + 200.0).prefix("x ").speed(1.0));
+                    ui.add(egui::DragValue::new(&mut w.y).range(-200.0..=size.y + 200.0).prefix("y ").speed(1.0));
                     if ui.small_button("Center H").clicked() {
-                        w.x = 240.0;
+                        w.x = size.x / 2.0;
                         w.align = if w.kind == WidgetKind::Text { Align::Center } else { w.align };
                     }
                 });
@@ -244,7 +269,8 @@ impl App {
 
                     ui.label("Font");
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut w.size).range(6.0..=300.0).suffix(" px"));
+                        let biggest = if self.display.is_cooler() { 300.0 } else { 400.0 };
+                        ui.add(egui::DragValue::new(&mut w.size).range(6.0..=biggest).suffix(" px"));
                         for f in FontKind::ALL {
                             ui.selectable_value(&mut w.font, f, f.label());
                         }
@@ -323,8 +349,8 @@ impl App {
                     WidgetKind::Bar | WidgetKind::Graph | WidgetKind::Panel => {
                         ui.label("Size");
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut w.width).range(4.0..=480.0).prefix("w "));
-                            ui.add(egui::DragValue::new(&mut w.height).range(2.0..=480.0).prefix("h "));
+                            ui.add(egui::DragValue::new(&mut w.width).range(4.0..=size.x).prefix("w "));
+                            ui.add(egui::DragValue::new(&mut w.height).range(2.0..=size.y).prefix("h "));
                             if w.kind == WidgetKind::Panel {
                                 ui.add(egui::DragValue::new(&mut w.radius).range(0.0..=240.0).prefix("corner "));
                             }
@@ -429,9 +455,13 @@ impl App {
             ui.checkbox(&mut self.import_opts.smooth, "Smooth GIFs").on_hover_text("Removes the dot pattern of dithered GIFs while importing");
         });
         ui.label(
-            RichText::new("Tip: you can also drop files onto the window. Frames are pre-scaled to 480×480 once, so playback is nearly free.")
-                .color(style::MUTED)
-                .small(),
+            RichText::new(format!(
+                "Tip: you can also drop files onto the window. Frames are pre-scaled to {}×{} once, so playback is nearly free.",
+                self.size().x,
+                self.size().y
+            ))
+            .color(style::MUTED)
+            .small(),
         );
         if let Some(job) = &self.import_job {
             let p = job.lock().unwrap().progress;
@@ -445,11 +475,15 @@ impl App {
         }
         let mut delete: Option<String> = None;
         // Frames can't wrap themselves (their size is unknown up front), so lay out rows by hand.
-        let cols = ((ui.available_width() + 8.0) / 160.0).floor().max(1.0) as usize;
+        let thumb = self.thumb_size(132.0);
+        let tile = thumb.x.max(132.0);
+        let cols = ((ui.available_width() + 8.0) / (tile + 28.0)).floor().max(1.0) as usize;
         for row in list.chunks(cols) {
             ui.horizontal(|ui| {
                 for m in row {
                     let selected = self.cfg.background.media == m.name;
+                    // The bar's media is imported either for lying flat or for standing upright.
+                    let fits = m.canvas == self.cfg.canvas();
                     let tex = self.media_thumb(ui.ctx(), &m.name);
                     let frame = egui::Frame::new()
                         .fill(if selected { style::CARD_HI } else { style::CARD })
@@ -457,24 +491,29 @@ impl App {
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::same(8));
                     let r = frame.show(ui, |ui| {
-                        ui.set_width(132.0);
+                        ui.set_width(tile);
                         ui.vertical(|ui| {
                             match &tex {
                                 Some(t) => {
-                                    ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(132.0)).corner_radius(CornerRadius::same(8)));
+                                    ui.add(egui::Image::new(t).fit_to_exact_size(thumb).corner_radius(CornerRadius::same(8)));
                                 }
                                 None => {
-                                    ui.allocate_exact_size(Vec2::splat(132.0), Sense::hover());
+                                    ui.allocate_exact_size(thumb, Sense::hover());
                                 }
                             }
                             ui.label(RichText::new(&m.name).font(style::bold(13.0)));
                             let kind = if m.frames > 1 { format!("{} frames · {:.1}s", m.frames, m.duration_ms as f32 / 1000.0) } else { "Image".into() };
                             ui.label(RichText::new(format!("{kind} · {:.1} MB", m.bytes as f32 / 1048576.0)).color(style::MUTED).small());
+                            if !fits {
+                                ui.label(RichText::new("Made for the other direction").color(style::WARN).small());
+                            }
                         });
                     });
                     let resp = ui.interact(r.response.rect, egui::Id::unique(("media", &m.name)), Sense::click());
-                    if resp.clicked() {
+                    if resp.clicked() && fits {
                         self.cfg.background.media = m.name.clone();
+                    } else if resp.clicked() {
+                        self.toast(format!("“{}” was imported with the screen turned the other way. Import it again to use it like this.", m.name), true);
                     }
                     resp.context_menu(|ui| {
                         if ui.button("🗑 Delete").clicked() {
@@ -486,10 +525,10 @@ impl App {
             });
         }
         if let Some(name) = delete {
-            match pv360_core::media::delete(&name) {
+            match pv360_core::media::delete(self.display, &name) {
                 Ok(()) => {
                     self.thumbs.remove(&name);
-                    self.media_list = pv360_core::media::list();
+                    self.media_list = pv360_core::media::list(self.display);
                     if self.cfg.background.media == name {
                         self.cfg.background.media.clear();
                     }
@@ -507,10 +546,11 @@ impl App {
         if let Some(t) = self.thumbs.get(name) {
             return Some(t.clone());
         }
-        let pack = pv360_core::media::MediaPack::open(&paths::media_file(name)).ok()?;
-        let (w, h, px) = codec::decode_any(pack.frame(0)).ok()?;
-        let img = downscale(&px, w, h, 3);
-        let t = ctx.load_texture(format!("thumb-{name}"), img, TextureOptions::LINEAR);
+        let pack = MediaPack::open(&paths::media_file(self.display, name)).ok()?;
+        let (w, h) = pack.shape.canvas();
+        let mut cv = Canvas::new(w, h);
+        pack.decode(0, &mut cv, &mut Vec::new()).ok()?;
+        let t = ctx.load_texture(format!("{}-thumb-{name}", self.display), thumbnail(&cv), TextureOptions::LINEAR);
         self.thumbs.insert(name.to_string(), t.clone());
         Some(t)
     }
@@ -518,7 +558,7 @@ impl App {
     // ── Themes ────────────────────────────────────────────────────────────
 
     pub(super) fn refresh_themes(&mut self) {
-        let mut v: Vec<String> = std::fs::read_dir(paths::themes_dir())
+        let mut v: Vec<String> = std::fs::read_dir(paths::themes_dir(self.display))
             .into_iter()
             .flatten()
             .flatten()
@@ -534,21 +574,12 @@ impl App {
         self.user_themes = v;
     }
 
-    fn apply_theme_config(&mut self, t: Config, name: &str) {
-        self.cfg.background = t.background;
-        self.cfg.widgets = t.widgets;
-        self.cfg.warn_color = t.warn_color;
-        self.cfg.crit_color = t.crit_color;
-        self.cfg.theme_name = name.to_string();
-        self.selected = None;
-    }
-
     pub(super) fn import_theme_file(&mut self, path: &Path) {
-        match Config::load(path) {
+        match Config::load(self.display, path) {
             Ok(_) => {
                 let name = paths::sanitize_name(&path.file_stem().unwrap_or_default().to_string_lossy());
-                let dst = paths::themes_dir().join(format!("{name}.toml"));
-                match std::fs::create_dir_all(paths::themes_dir()).and_then(|_| std::fs::copy(path, &dst)) {
+                let dst = paths::theme_file(self.display, &name);
+                match std::fs::create_dir_all(paths::themes_dir(self.display)).and_then(|_| std::fs::copy(path, &dst)) {
                     Ok(_) => {
                         self.refresh_themes();
                         self.toast(format!("Theme “{name}” imported"), false);
@@ -556,21 +587,23 @@ impl App {
                     Err(e) => self.toast(format!("Import failed: {e}"), true),
                 }
             }
-            Err(e) => self.toast(format!("Not a pv360 theme: {e}"), true),
+            Err(e) => self.toast(format!("Not a theme for the {}: {e}", self.display), true),
         }
     }
 
     pub(super) fn export_theme(&mut self, name: &str, dst: &Path) {
-        match std::fs::copy(paths::themes_dir().join(format!("{name}.toml")), dst) {
+        match std::fs::copy(paths::theme_file(self.display, name), dst) {
             Ok(_) => self.toast(format!("Exported to {}", dst.display()), false),
             Err(e) => self.toast(format!("Export failed: {e}"), true),
         }
     }
 
     fn render_preset_thumbs(&mut self, ctx: &egui::Context) {
-        let mut cv = Canvas::new(480, 480);
+        let (w, h) = self.cfg.canvas();
+        self.preset_thumbs = ((w, h), Vec::new());
+        let mut cv = Canvas::new(w, h);
         let now = chrono::Local::now();
-        for name in presets::NAMES {
+        for name in presets::names(self.display) {
             let mut c = self.cfg.clone();
             presets::apply(&mut c, name);
             let mut scene = Scene::new(&c);
@@ -589,25 +622,26 @@ impl App {
                 saved.push((w.sensor.clone(), self.sensors.replace_history(&w.sensor, Some(fake))));
             }
             scene.prepare(&c, &self.sensors.readings, &self.sensors, &now);
-            let base = c.background.kind == BackgroundKind::Media
-                && self.media.as_ref().is_some_and(|(_, p)| codec::decode_into(p.frame(0), &mut cv.px, 480, 480).is_ok());
+            let base = c.background.kind == BackgroundKind::Media && self.media.as_ref().is_some_and(|(_, p)| p.decode(0, &mut cv, &mut Vec::new()).is_ok());
             scene.draw(&c, &mut cv, base, &self.sensors, &now, Overlay::default());
             for (id, h) in saved.into_iter().rev() {
                 self.sensors.replace_history(&id, h);
             }
-            let img = downscale(&cv.px, 480, 480, 3);
-            self.preset_thumbs.push((name.to_string(), ctx.load_texture(format!("preset-{name}"), img, TextureOptions::LINEAR)));
+            let texture = ctx.load_texture(format!("{}-preset-{name}", self.display), thumbnail(&cv), TextureOptions::LINEAR);
+            self.preset_thumbs.1.push((name.to_string(), texture));
         }
     }
 
     pub(super) fn tab_themes(&mut self, ui: &mut egui::Ui) {
-        if self.preset_thumbs.is_empty() {
+        if self.preset_thumbs.0 != self.cfg.canvas() {
             self.render_preset_thumbs(ui.ctx());
         }
         section(ui, "Built-in layouts");
         let mut apply: Option<String> = None;
-        let cols = ((ui.available_width() + 8.0) / 178.0).floor().max(1.0) as usize;
-        for row in self.preset_thumbs.chunks(cols) {
+        let thumb = self.thumb_size(150.0);
+        let tile = thumb.x.max(110.0);
+        let cols = ((ui.available_width() + 8.0) / (tile + 28.0)).floor().max(1.0) as usize;
+        for row in self.preset_thumbs.1.chunks(cols) {
             ui.horizontal(|ui| {
                 for (name, tex) in row {
                     let active = self.cfg.theme_name == *name;
@@ -618,7 +652,8 @@ impl App {
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(150.0)).corner_radius(CornerRadius::same(8)));
+                                ui.set_width(tile);
+                                ui.add(egui::Image::new(tex).fit_to_exact_size(thumb).corner_radius(CornerRadius::same(8)));
                                 ui.label(RichText::new(name).font(style::bold(13.0)));
                             });
                         });
@@ -643,7 +678,7 @@ impl App {
                     let name = paths::sanitize_name(if self.new_theme_name.is_empty() { "My theme" } else { &self.new_theme_name });
                     let mut t = self.cfg.clone();
                     t.theme_name = name.clone();
-                    match t.save(&paths::themes_dir().join(format!("{name}.toml"))) {
+                    match t.save(&paths::theme_file(self.display, &name)) {
                         Ok(()) => {
                             self.cfg.theme_name = name.clone();
                             self.refresh_themes();
@@ -678,10 +713,13 @@ impl App {
                 ui.label(RichText::new("Saved themes appear here. Themes are plain TOML files you can share.").color(style::MUTED));
             }
             if let Some((name, a)) = action {
-                let path = paths::themes_dir().join(format!("{name}.toml"));
+                let path = paths::theme_file(self.display, &name);
                 match a {
-                    "apply" => match Config::load(&path) {
-                        Ok(t) => self.apply_theme_config(t, &name),
+                    "apply" => match Config::load(self.display, &path) {
+                        Ok(t) => {
+                            self.cfg.apply_theme(t, &name);
+                            self.selected = None;
+                        }
                         Err(e) => self.toast(e, true),
                     },
                     "export" => self.pick_file(FileTask::ExportTheme(name.clone()), &[("pv360 theme", &["toml"])], Some(&format!("{name}.toml"))),
@@ -754,9 +792,8 @@ impl App {
             } else {
                 Widget { kind: WidgetKind::Text, text: format!("{{{id}}}"), size: 36.0, ..Default::default() }
             };
-            self.cfg.widgets.push(w);
-            self.selected = Some(self.cfg.widgets.len() - 1);
-            self.tab = super::Tab::Layout;
+            self.add_widget(w);
+            self.tab = Tab::Layout;
         }
     }
 
@@ -849,6 +886,13 @@ impl App {
                 ui.label("JPEG quality");
                 ui.add(egui::Slider::new(&mut self.cfg.jpeg_quality, 50..=100)).on_hover_text("Higher = sharper text, more USB traffic");
                 ui.end_row();
+                if self.display == Display::Screen {
+                    ui.label("Colour");
+                    ui.checkbox(&mut self.cfg.full_chroma, "at full resolution").on_hover_text(
+                        "Sharper edges on coloured text, for bigger frames. Not confirmed on every model: if the picture breaks up, turn it off.",
+                    );
+                    ui.end_row();
+                }
                 ui.label("Max animation fps");
                 ui.add(egui::Slider::new(&mut self.cfg.max_fps, 5..=60));
                 ui.end_row();
@@ -856,8 +900,10 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.cfg.sensor_interval_ms, 250..=5000).suffix(" ms").logarithmic(true));
                 ui.end_row();
                 ui.label("Keepalive");
-                ui.add(egui::Slider::new(&mut self.cfg.keepalive_ms, 200..=1500).suffix(" ms"))
-                    .on_hover_text("The cooler shows its logo again ~2 s after the last frame, so a still picture is re-sent this often.");
+                ui.add(egui::Slider::new(&mut self.cfg.keepalive_ms, 200..=1500).suffix(" ms")).on_hover_text(match self.display {
+                    Display::Cooler => "The cooler shows its logo again ~2 s after the last frame, so a still picture is re-sent this often.",
+                    Display::Screen => "How often a still picture is sent again, in case one gets lost on the way.",
+                });
                 ui.end_row();
             });
         });
@@ -882,11 +928,14 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                if ui.button("🔌 Reconnect cooler").clicked() {
-                    self.link.send(super::link::Cmd::Reconnect);
+                if ui.button(format!("🔌 Reconnect {}", self.display)).on_hover_text("Try this if it stays dark or shows the wrong picture").clicked() {
+                    self.link.send(Cmd::Reconnect);
                 }
                 if ui.button("📁 Open config folder").clicked() {
-                    let _ = Command::new("xdg-open").arg(paths::config_dir()).spawn();
+                    let dir = paths::config_dir(self.display);
+                    // Nothing has been saved yet the first time.
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = Command::new("xdg-open").arg(dir).spawn();
                 }
             });
             let st = self.link.state.lock().unwrap();
@@ -911,11 +960,18 @@ impl App {
         ui.add_space(8.0);
         section(ui, "About");
         ui.label(
-            RichText::new(
-                "pv360 drives the 480×480 LCD of the Thermalright Peerless Vision 360 (USB 87ad:70db) directly. \
-                 Protocol reverse-engineered by the thermalright-trcc-linux project. Fans, pump and ARGB are wired to the \
-                 motherboard; control them in the BIOS or with OpenRGB.",
-            )
+            RichText::new(match self.display {
+                Display::Cooler => {
+                    "pv360 drives the 480×480 LCD of the Thermalright Peerless Vision 360 (USB 87ad:70db) directly. \
+                     Protocol reverse-engineered by the thermalright-trcc-linux project. Fans, pump and ARGB are wired to the \
+                     motherboard; control them in the BIOS or with OpenRGB."
+                }
+                Display::Screen => {
+                    "The YEAH MAGIC screen is no monitor, so it never shows up in the system's display settings: pv360 draws a \
+                     1920×462 picture and sends it over USB. Protocol reverse-engineered by the sub-screen-player, CleanD92, \
+                     U-Sidecar, d92_driver, SubScreen and MiraLite projects."
+                }
+            })
             .color(style::MUTED)
             .small(),
         );
@@ -930,6 +986,11 @@ fn opt_value(ui: &mut egui::Ui, label: &str, v: &mut Option<f32>, default: f32) 
     if let Some(x) = v.as_mut() {
         ui.add(egui::DragValue::new(x).speed(0.5));
     }
+}
+
+/// A picture at the size it has on a thumbnail tile, or a little more.
+fn thumbnail(cv: &Canvas) -> egui::ColorImage {
+    downscale(&cv.px, cv.w, cv.h, if cv.w == cv.h { 3 } else { 5 })
 }
 
 /// Box-filter downscale of packed RGB by an integer factor.

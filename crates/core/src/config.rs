@@ -1,6 +1,8 @@
-//! User configuration: what the panel shows and how. Stored as TOML in
-//! `~/.config/pv360/config.toml`; saved themes are the same format.
+//! User configuration: what a display shows and how. Each display has its own
+//! TOML file (see `paths::config_file`); saved themes are the same format.
 
+use crate::display::Display;
+use crate::render::JpegFormat;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::Path;
 
@@ -360,10 +362,13 @@ pub enum TempUnit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// The display these settings are made for.
+    #[serde(skip_serializing_if = "Display::is_cooler")]
+    pub display: Display,
     /// Shown in the GUI; set when a theme is applied.
     pub theme_name: String,
     pub screen_on: bool,
-    /// Software brightness, 0–100 %.
+    /// Brightness, 0–100 %.
     pub brightness: u8,
     /// Clockwise rotation of the picture on the glass: 0, 90, 180, 270.
     pub rotation: u16,
@@ -374,6 +379,14 @@ pub struct Config {
     pub sensor_interval_ms: u32,
     /// How often an unchanged frame is re-sent so the panel keeps showing it.
     pub keepalive_ms: u32,
+    /// Screen only: send colour at full resolution. Sharper coloured text, but
+    /// bigger frames, and not confirmed on every model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_chroma: bool,
+    /// Screen only: the USB id ("vvvv:pppp") to drive when pv360 doesn't
+    /// recognise the screen by itself.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub usb_id: String,
     pub temp_unit: TempUnit,
     /// Contrasting outline behind text when the background is an image/GIF/video.
     pub text_outline: bool,
@@ -389,6 +402,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let mut c = Config {
+            display: Display::Cooler,
             theme_name: String::new(),
             screen_on: true,
             brightness: 100,
@@ -397,6 +411,8 @@ impl Default for Config {
             max_fps: 30,
             sensor_interval_ms: 1000,
             keepalive_ms: 500,
+            full_chroma: false,
+            usb_id: String::new(),
             temp_unit: TempUnit::Celsius,
             text_outline: true,
             warn_color: Rgba::rgb(0xff, 0xb0, 0x20),
@@ -411,7 +427,49 @@ impl Default for Config {
     }
 }
 
+/// Overlay `new` on `base`, table by table.
+fn merge(base: &mut toml::Table, new: toml::Table) {
+    for (key, value) in new {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(n)) => merge(b, n),
+            (_, value) => _ = base.insert(key, value),
+        }
+    }
+}
+
 impl Config {
+    pub fn default_for(display: Display) -> Config {
+        let mut c = Config::default();
+        if display == Display::Screen {
+            c.display = display;
+            // Four times the pixels of the cooler's LCD over a slower link.
+            c.jpeg_quality = 88;
+            c.keepalive_ms = 1000;
+            crate::presets::apply(&mut c, "Dashboard");
+        }
+        c
+    }
+
+    /// Width and height of the picture this config describes.
+    pub fn canvas(&self) -> (usize, usize) {
+        self.display.canvas(self.rotation)
+    }
+
+    /// How to encode a frame that, if something is moving, has `send_ms`
+    /// milliseconds to get to the display.
+    pub fn jpeg_format(&self, send_ms: Option<f32>) -> JpegFormat {
+        JpegFormat { quality: self.jpeg_quality, full_chroma: self.display.is_cooler() || self.full_chroma, max_bytes: self.display.max_frame_bytes(send_ms) }
+    }
+
+    /// Take over the look of a theme; device settings stay as they are.
+    pub fn apply_theme(&mut self, t: Config, name: &str) {
+        self.background = t.background;
+        self.widgets = t.widgets;
+        self.warn_color = t.warn_color;
+        self.crit_color = t.crit_color;
+        self.theme_name = name.to_string();
+    }
+
     /// Clamp everything into the ranges the daemon can honour.
     pub fn sanitize(&mut self) {
         self.brightness = self.brightness.min(100);
@@ -423,6 +481,7 @@ impl Config {
         self.max_fps = self.max_fps.clamp(1, 60);
         self.sensor_interval_ms = self.sensor_interval_ms.clamp(250, 60_000);
         self.keepalive_ms = self.keepalive_ms.clamp(100, 2_000);
+        self.usb_id = crate::d92::parse_usb_id(&self.usb_id).map_or(String::new(), |(v, p)| format!("{v:04x}:{p:04x}"));
         self.night.brightness = self.night.brightness.min(100);
         self.background.dim = self.background.dim.min(100);
         if !(self.background.speed > 0.05 && self.background.speed < 20.0) {
@@ -438,21 +497,36 @@ impl Config {
         }
     }
 
-    pub fn load(path: &Path) -> Result<Config, String> {
-        let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut c: Config = toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?;
+    /// Parse settings or a theme for `display`. Files that don't name a display
+    /// are the cooler's, so a layout can't end up on the wrong one.
+    pub fn parse(display: Display, s: &str) -> Result<Config, String> {
+        let mut c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        if c.display != display {
+            return Err(format!("made for the {} (it needs the line: display = \"{display}\")", c.display));
+        }
+        if display == Display::Screen {
+            // What the file leaves out takes the screen's defaults, not the cooler's.
+            let mut t = toml::Table::try_from(Config::default_for(display)).map_err(|e| e.to_string())?;
+            merge(&mut t, toml::from_str(s).map_err(|e| e.to_string())?);
+            c = t.try_into().map_err(|e: toml::de::Error| e.to_string())?;
+        }
         c.sanitize();
         Ok(c)
     }
 
-    pub fn load_or_default(path: &Path) -> Config {
-        match Config::load(path) {
+    pub fn load(display: Display, path: &Path) -> Result<Config, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Config::parse(display, &s).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn load_or_default(display: Display, path: &Path) -> Config {
+        match Config::load(display, path) {
             Ok(c) => c,
             Err(e) => {
                 if path.exists() {
                     log::warn!("config unreadable, using defaults: {e}");
                 }
-                Config::default()
+                Config::default_for(display)
             }
         }
     }
@@ -486,5 +560,40 @@ mod tests {
         let p: Config = toml::from_str("brightness = 40\n").unwrap();
         assert_eq!(p.brightness, 40);
         assert_eq!(p.jpeg_quality, 97);
+    }
+
+    #[test]
+    fn the_coolers_file_says_nothing_about_the_screen() {
+        let s = toml::to_string_pretty(&Config::default()).unwrap();
+        for key in ["display", "full_chroma", "usb_id"] {
+            assert!(!s.contains(key), "{key} leaked into the cooler's config");
+        }
+    }
+
+    #[test]
+    fn screen_config() {
+        let mut c = Config::default_for(Display::Screen);
+        c.usb_id = "1234:5678".into();
+        c.full_chroma = true;
+        let s = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(Config::parse(Display::Screen, &s).unwrap(), c);
+        // Left-out keys take the screen's defaults, not the cooler's.
+        let p = Config::parse(Display::Screen, "display = \"screen\"\nbrightness = 40\n[background]\ndim = 5\n").unwrap();
+        let mut want = Config::default_for(Display::Screen);
+        want.brightness = 40;
+        want.background.dim = 5;
+        assert_eq!(p, want);
+        // A USB id that isn't one counts as not set.
+        c.usb_id = "87AD:70db".into();
+        c.sanitize();
+        assert_eq!(c.usb_id, "87ad:70db");
+        c.usb_id = "the big one".into();
+        c.sanitize();
+        assert_eq!(c.usb_id, "");
+        // A layout made for one display is refused by the other.
+        assert!(Config::parse(Display::Cooler, &s).unwrap_err().contains("made for the screen"));
+        let cooler = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(Config::parse(Display::Screen, &cooler).unwrap_err().contains("made for the cooler"));
+        assert!(Config::parse(Display::Screen, "brightness = \"x\"").unwrap_err().contains("line 1"));
     }
 }
