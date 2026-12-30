@@ -1,5 +1,6 @@
 //! Daemon ↔ client protocol: one JSON object per line over a Unix socket.
 
+use crate::Display;
 use crate::config::Config;
 use crate::sensors::SensorInfo;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+/// Requests are about the cooler unless they come wrapped in `Screen`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -28,6 +30,22 @@ pub enum Request {
     ReloadMedia,
     /// Force a reconnect to the panel.
     Reconnect,
+    /// The same for the YEAH MAGIC screen. It is a command of its own so that a
+    /// daemon too old to know the screen refuses it, instead of taking the
+    /// request for the cooler's.
+    Screen {
+        request: Box<Request>,
+    },
+}
+
+impl Request {
+    /// Address this request to `display`.
+    pub fn to(self, display: Display) -> Request {
+        match display {
+            Display::Cooler => self,
+            Display::Screen => Request::Screen { request: Box::new(self) },
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -39,8 +57,14 @@ pub struct Status {
     pub version: String,
     pub connected: bool,
     pub model: Option<String>,
+    /// The cooler's model numbers.
     pub pm: Option<u8>,
     pub sub: Option<u8>,
+    /// The screen's USB id and firmware version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<String>,
     pub dry_run: bool,
     /// Frames per second actually pushed to the panel (incl. keepalives).
     pub fps: f32,
@@ -80,6 +104,9 @@ pub enum Response {
     },
 }
 
+/// What to say when the daemon is from before there was a screen.
+const OUTDATED: &str = "the running pv360d is an older version that doesn't know the screen. Restart it: systemctl --user restart pv360d";
+
 pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -103,17 +130,45 @@ impl Client {
         if n == 0 {
             return Err("daemon closed the connection".into());
         }
-        serde_json::from_str(&self.line).map_err(|e| format!("bad reply: {e}"))
+        match serde_json::from_str(&self.line).map_err(|e| format!("bad reply: {e}"))? {
+            Response::Error { message } if message.contains("unknown variant `screen`") => Ok(Response::Error { message: OUTDATED.into() }),
+            r => Ok(r),
+        }
     }
 }
 
 /// One-shot request helper for the CLI.
-pub fn call(req: &Request) -> Result<Response, String> {
+pub fn call(display: Display, req: Request) -> Result<Response, String> {
     let mut c = Client::connect().map_err(|e| {
         format!("cannot reach pv360d at {} ({e}). Is the daemon running? Try: systemctl --user start pv360d", crate::paths::socket_path().display())
     })?;
-    match c.request(req)? {
+    match c.request(&req.to(display))? {
         Response::Error { message } => Err(message),
         r => Ok(r),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_for_the_cooler_look_as_they_always_did() {
+        let json = |r: Request| serde_json::to_string(&r).unwrap();
+        assert_eq!(json(Request::Status.to(Display::Cooler)), r#"{"cmd":"status"}"#);
+        assert_eq!(json(Request::Status.to(Display::Screen)), r#"{"cmd":"screen","request":{"cmd":"status"}}"#);
+        // Replies from a daemon that doesn't know the newer fields still parse.
+        let mut old = serde_json::to_value(Status::default()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("firmware").is_none(), "unset fields are left out");
+        serde_json::from_value::<Status>(old).unwrap();
+    }
+
+    #[test]
+    fn a_whole_config_survives_the_trip() {
+        let config = Config::default_for(Display::Screen);
+        let line = serde_json::to_string(&Request::SetConfig { config: Box::new(config.clone()), save: false }.to(Display::Screen)).unwrap();
+        let Request::Screen { request } = serde_json::from_str(&line).unwrap() else { panic!("{line}") };
+        let Request::SetConfig { config: back, save: false } = *request else { panic!("{request:?}") };
+        assert_eq!(*back, config);
     }
 }

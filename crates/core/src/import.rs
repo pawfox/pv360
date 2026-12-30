@@ -1,13 +1,13 @@
 //! Import images, GIFs and videos into media packs (GUI/CLI side only; the
 //! daemon is built without this module and its image-decoding dependencies).
 //!
-//! Every frame is scaled to 480×480 once, here, and stored as a JPEG, so the
+//! Every frame is scaled to the display once, here, and stored as a JPEG, so the
 //! daemon never resizes or decodes GIFs at playback time.
 
+use crate::Display;
 use crate::config::Rgba;
-use crate::media::{self, MediaInfo};
-use crate::render::codec::encode_rgb;
-use crate::{HEIGHT, WIDTH};
+use crate::media::{self, MediaInfo, Shape};
+use crate::render::{Canvas, Codec, JpegFormat};
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::AnimationDecoder;
@@ -39,6 +39,9 @@ impl Fit {
 
 #[derive(Clone, Debug)]
 pub struct ImportOptions {
+    /// The display to import for, and how it is mounted.
+    pub display: Display,
+    pub rotation: u16,
     pub fit: Fit,
     /// Letterbox / transparency colour.
     pub background: Rgba,
@@ -50,9 +53,32 @@ pub struct ImportOptions {
     pub smooth: bool,
 }
 
-impl Default for ImportOptions {
-    fn default() -> Self {
-        ImportOptions { fit: Fit::Cover, background: Rgba::BLACK, max_frames: 900, video_fps: 24, quality: 97, smooth: true }
+impl ImportOptions {
+    pub fn new(display: Display, rotation: u16) -> Self {
+        let quality = if display.is_cooler() { 97 } else { 90 };
+        ImportOptions { display, rotation, fit: Fit::Cover, background: Rgba::BLACK, max_frames: 900, video_fps: 24, quality, smooth: true }
+    }
+
+    fn encoder(&self) -> FrameEncoder {
+        FrameEncoder { codec: Codec::default(), display: self.display, quality: self.quality, turn: Shape::of(self.display, self.rotation).turn }
+    }
+}
+
+/// Turns upright pictures into frames that can go to the panel as they are.
+struct FrameEncoder {
+    codec: Codec,
+    display: Display,
+    quality: u8,
+    turn: u16,
+}
+
+impl FrameEncoder {
+    /// `frame_ms` is how long the frame is shown; None for a still picture.
+    fn encode(&mut self, cv: &Canvas, frame_ms: Option<u32>) -> Vec<u8> {
+        let max_bytes = self.display.max_frame_bytes(frame_ms.map(|ms| ms as f32));
+        // Always half-resolution colour for the screen: every model takes it.
+        let f = JpegFormat { quality: self.quality, full_chroma: self.display.is_cooler(), max_bytes };
+        self.codec.encode(cv, self.turn, 100, &f)
     }
 }
 
@@ -67,11 +93,11 @@ pub fn ffmpeg_available() -> bool {
 }
 
 /// Default pack name for a file: its stem, made filesystem-safe and unique.
-pub fn suggest_name(path: &Path) -> String {
+pub fn suggest_name(display: Display, path: &Path) -> String {
     let stem = crate::paths::sanitize_name(&path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
     let mut name = stem.clone();
     let mut i = 2;
-    while crate::paths::media_file(&name).exists() {
+    while crate::paths::media_file(display, &name).exists() {
         name = format!("{stem} {i}");
         i += 1;
     }
@@ -85,16 +111,17 @@ pub fn import(path: &Path, name: &str, opts: &ImportOptions, progress: &mut dyn 
     if frames.is_empty() {
         return Err("no frames could be decoded".into());
     }
-    let out = crate::paths::media_file(&name);
-    media::write_pack(&out, &frames).map_err(|e| format!("writing {}: {e}", out.display()))?;
+    let out = crate::paths::media_file(opts.display, &name);
+    media::write_pack(&out, Shape::of(opts.display, opts.rotation), &frames).map_err(|e| format!("writing {}: {e}", out.display()))?;
     progress(1.0);
-    media::info(&name).ok_or_else(|| "pack written but unreadable".into())
+    media::info(opts.display, &name).ok_or_else(|| "pack written but unreadable".into())
 }
 
 fn import_image(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)) -> Result<Vec<(Vec<u8>, u32)>, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let open = || std::fs::File::open(path).map(BufReader::new).map_err(|e| format!("{}: {e}", path.display()));
     let mut scaler = Scaler::new(opts);
+    let mut encoder = opts.encoder();
     let mut out = Vec::new();
 
     let animated: Option<image::Frames> = match ext.as_str() {
@@ -133,8 +160,7 @@ fn import_image(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
                     undither(&mut raw, w as usize, h as usize, strength);
                 }
             }
-            let rgb = scaler.scale_rgba(&raw, w, h)?;
-            out.push((encode_rgb(&rgb, WIDTH as u16, HEIGHT as u16, opts.quality), ms));
+            out.push((encoder.encode(&scaler.scale_rgba(&raw, w, h)?, Some(ms)), ms));
             if i % 4 == 0 {
                 progress((i as f32 / opts.max_frames as f32).min(0.95));
             }
@@ -150,8 +176,7 @@ fn import_image(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
         .map_err(|e| format!("{}: {e}", path.display()))?
         .to_rgba8();
     let (w, h) = img.dimensions();
-    let rgb = scaler.scale_rgba(img.as_raw(), w, h)?;
-    out.push((encode_rgb(&rgb, WIDTH as u16, HEIGHT as u16, opts.quality), 1000));
+    out.push((encoder.encode(&scaler.scale_rgba(img.as_raw(), w, h)?, None), 1000));
     Ok(out)
 }
 
@@ -159,7 +184,7 @@ fn import_video(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
     if !ffmpeg_available() {
         return Err("video import needs ffmpeg (sudo apt install ffmpeg)".into());
     }
-    let (w, h) = (WIDTH, HEIGHT);
+    let (w, h) = opts.display.canvas(opts.rotation);
     let bg = format!("0x{:02x}{:02x}{:02x}", opts.background.0, opts.background.1, opts.background.2);
     let scale = match opts.fit {
         Fit::Cover => format!("scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}"),
@@ -177,13 +202,14 @@ fn import_video(path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(f32)
         .spawn()
         .map_err(|e| format!("ffmpeg: {e}"))?;
     let mut stdout = child.stdout.take().unwrap();
-    let mut buf = vec![0u8; (w * h * 3) as usize];
+    let mut cv = Canvas::new(w, h);
+    let mut encoder = opts.encoder();
     let delay = (1000 / fps).max(10);
     let mut out = Vec::new();
     loop {
-        match stdout.read_exact(&mut buf) {
+        match stdout.read_exact(&mut cv.px) {
             Ok(()) => {
-                out.push((encode_rgb(&buf, w as u16, h as u16, opts.quality), delay));
+                out.push((encoder.encode(&cv, Some(delay)), delay));
                 if out.len() % 8 == 0 {
                     progress((out.len() as f32 / opts.max_frames as f32).min(0.95));
                 }
@@ -289,15 +315,18 @@ struct Scaler {
     resizer: Resizer,
     fit: Fit,
     bg: Rgba,
+    size: (usize, usize),
 }
 
 impl Scaler {
     fn new(opts: &ImportOptions) -> Self {
-        Scaler { resizer: Resizer::new(), fit: opts.fit, bg: opts.background }
+        Scaler { resizer: Resizer::new(), fit: opts.fit, bg: opts.background, size: opts.display.canvas(opts.rotation) }
     }
 
-    /// Composite RGBA over the background colour, then scale to 480×480 RGB.
-    fn scale_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    /// Composite RGBA over the background colour, then scale to the display.
+    fn scale_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Canvas, String> {
+        let (cw, ch) = self.size;
+        let (dw, dh) = (cw as u32, ch as u32);
         let bg = self.bg;
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for p in rgba.as_chunks::<4>().0 {
@@ -309,26 +338,24 @@ impl Scaler {
         let alg = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
         match self.fit {
             Fit::Cover | Fit::Stretch => {
-                let mut dst = Image::new(WIDTH, HEIGHT, PixelType::U8x3);
+                let mut dst = Image::new(dw, dh, PixelType::U8x3);
                 let o = if self.fit == Fit::Cover { alg.fit_into_destination(Some((0.5, 0.5))) } else { alg };
                 self.resizer.resize(&src, &mut dst, &o).map_err(|e| e.to_string())?;
-                Ok(dst.into_vec())
+                Ok(Canvas { w: cw, h: ch, px: dst.into_vec() })
             }
             Fit::Contain => {
-                let s = (WIDTH as f32 / w as f32).min(HEIGHT as f32 / h as f32);
-                let (sw, sh) = (((w as f32 * s).round() as u32).clamp(1, WIDTH), ((h as f32 * s).round() as u32).clamp(1, HEIGHT));
+                let s = (dw as f32 / w as f32).min(dh as f32 / h as f32);
+                let (sw, sh) = (((w as f32 * s).round() as u32).clamp(1, dw), ((h as f32 * s).round() as u32).clamp(1, dh));
                 let mut dst = Image::new(sw, sh, PixelType::U8x3);
                 self.resizer.resize(&src, &mut dst, &alg).map_err(|e| e.to_string())?;
-                let mut out = vec![0u8; (WIDTH * HEIGHT * 3) as usize];
-                for p in out.as_chunks_mut::<3>().0 {
-                    p.copy_from_slice(&[bg.0, bg.1, bg.2]);
-                }
-                let (ox, oy) = ((WIDTH - sw) / 2, (HEIGHT - sh) / 2);
+                let mut out = Canvas::new(cw, ch);
+                out.fill(bg);
+                let (ox, oy) = ((dw - sw) / 2, (dh - sh) / 2);
                 let d = dst.buffer();
                 for y in 0..sh {
                     let s0 = (y * sw * 3) as usize;
-                    let d0 = (((oy + y) * WIDTH + ox) * 3) as usize;
-                    out[d0..d0 + (sw * 3) as usize].copy_from_slice(&d[s0..s0 + (sw * 3) as usize]);
+                    let d0 = (((oy + y) * dw + ox) * 3) as usize;
+                    out.px[d0..d0 + (sw * 3) as usize].copy_from_slice(&d[s0..s0 + (sw * 3) as usize]);
                 }
                 Ok(out)
             }

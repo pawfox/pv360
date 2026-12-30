@@ -1,5 +1,6 @@
 //! XDG locations used by the daemon and the GUI.
 
+use crate::display::Display;
 use std::path::{Path, PathBuf};
 
 fn home() -> PathBuf {
@@ -13,32 +14,44 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
     }
 }
 
-/// `~/.config/pv360`
-pub fn config_dir() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", ".config").join("pv360")
+/// The cooler came first and lives at the top; the screen has a folder of its own.
+fn for_display(base: PathBuf, d: Display) -> PathBuf {
+    match d {
+        Display::Cooler => base,
+        Display::Screen => base.join("screen"),
+    }
 }
 
-pub fn config_file() -> PathBuf {
-    config_dir().join("config.toml")
+/// `~/.config/pv360`, or `~/.config/pv360/screen`.
+pub fn config_dir(d: Display) -> PathBuf {
+    for_display(xdg("XDG_CONFIG_HOME", ".config").join("pv360"), d)
+}
+
+pub fn config_file(d: Display) -> PathBuf {
+    config_dir(d).join("config.toml")
 }
 
 /// User-saved themes, one TOML file each.
-pub fn themes_dir() -> PathBuf {
-    config_dir().join("themes")
+pub fn themes_dir(d: Display) -> PathBuf {
+    config_dir(d).join("themes")
 }
 
-/// `~/.local/share/pv360`
-pub fn data_dir() -> PathBuf {
-    xdg("XDG_DATA_HOME", ".local/share").join("pv360")
+pub fn theme_file(d: Display, name: &str) -> PathBuf {
+    themes_dir(d).join(format!("{name}.toml"))
+}
+
+/// `~/.local/share/pv360`, or `~/.local/share/pv360/screen`.
+pub fn data_dir(d: Display) -> PathBuf {
+    for_display(xdg("XDG_DATA_HOME", ".local/share").join("pv360"), d)
 }
 
 /// Imported images / GIFs / videos (`<name>.pvm`).
-pub fn media_dir() -> PathBuf {
-    data_dir().join("media")
+pub fn media_dir(d: Display) -> PathBuf {
+    data_dir(d).join("media")
 }
 
-pub fn media_file(name: &str) -> PathBuf {
-    media_dir().join(format!("{name}.pvm"))
+pub fn media_file(d: Display, name: &str) -> PathBuf {
+    media_dir(d).join(format!("{name}.pvm"))
 }
 
 /// Unix socket the daemon listens on.

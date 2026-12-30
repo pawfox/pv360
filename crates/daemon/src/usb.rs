@@ -3,6 +3,7 @@
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Buffer, Bulk, In, Out};
 use nusb::{Endpoint, MaybeFuture};
+use pv360_core::ipc::Status;
 use pv360_core::protocol::{self, PanelInfo};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(3000);
 
 pub struct Panel {
     out: Endpoint<Bulk, Out>,
-    pub info: PanelInfo,
+    info: PanelInfo,
     /// Reusable transfer buffers (one per 16 KiB chunk).
     pool: Vec<Buffer>,
     frame: Vec<u8>,
@@ -86,10 +87,12 @@ impl Panel {
         }
         Err(format!("handshake failed: {last_err}"))
     }
+}
 
+impl crate::panel::Panel for Panel {
     /// Send one JPEG frame: 64-byte header + payload in 16 KiB chunks, all
     /// queued at once so the transfer streams without gaps.
-    pub fn send(&mut self, jpeg: &[u8]) -> Result<(), String> {
+    fn send(&mut self, jpeg: &[u8]) -> Result<(), String> {
         self.frame.clear();
         self.frame.extend_from_slice(&protocol::frame_header(jpeg.len()));
         self.frame.extend_from_slice(jpeg);
@@ -130,6 +133,12 @@ impl Panel {
             c.status.map_err(|e| format!("ZLP: {e}"))?;
         }
         Ok(())
+    }
+
+    fn describe(&self, s: &mut Status) {
+        s.model = Some(self.info.model_name().to_string());
+        s.pm = Some(self.info.pm);
+        s.sub = Some(self.info.sub);
     }
 }
 

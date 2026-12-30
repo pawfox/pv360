@@ -1,5 +1,5 @@
 [Unit]
-Description=PV360 – Thermalright Peerless Vision 360 LCD driver
+Description=PV360 – driver for the Peerless Vision 360 LCD and the YEAH MAGIC screen
 Documentation=https://github.com/pawfox/pv360
 
 [Service]

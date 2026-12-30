@@ -1,19 +1,22 @@
-//! The frame loop. Sleeps until the next thing that can change the picture
-//! (a clock tick, a sensor sample, a GIF frame, a keepalive) and does the
-//! least work possible when it wakes:
+//! The frame loop. Each display has an engine of its own, on its own thread, with
+//! its own settings, sensors and connection; they share nothing.
+//!
+//! An engine sleeps until the next thing that can change the picture (a clock
+//! tick, a sensor sample, a GIF frame, a keepalive) and does the least work
+//! possible when it wakes:
 //!
 //! * unchanged content → nothing is drawn or encoded; the cached JPEG is re-sent
 //! * GIF/video with no overlay → stored JPEG frames are sent as-is
 //! * otherwise → draw + encode one frame (~3–5 ms)
 
-use crate::usb::Panel;
+use crate::panel::{self, Panel};
 use chrono::{Local, Timelike};
 use pv360_core::config::{BackgroundKind, Config, NightAction};
 use pv360_core::ipc::Status;
 use pv360_core::media::MediaPack;
-use pv360_core::render::{Canvas, Codec, Overlay, Scene, codec};
+use pv360_core::render::{Canvas, Codec, JpegFormat, Overlay, Scene};
 use pv360_core::sensors::{SensorInfo, Sensors};
-use pv360_core::{HEIGHT, WIDTH, paths};
+use pv360_core::{Display, paths};
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -30,8 +33,9 @@ pub enum Event {
     SensorsWanted,
 }
 
-/// State shared with the IPC threads.
+/// One display's state, shared between its engine and the IPC threads.
 pub struct Shared {
+    pub display: Display,
     pub config: Mutex<Config>,
     pub status: Mutex<Status>,
     /// (jpeg, rotation, sequence number)
@@ -45,18 +49,19 @@ pub struct Shared {
 impl Shared {
     pub fn new(cfg: Config) -> Shared {
         Shared {
+            display: cfg.display,
+            config_mtime: Mutex::new(config_mtime(cfg.display)),
             config: Mutex::new(cfg),
             status: Mutex::new(Status { version: env!("CARGO_PKG_VERSION").into(), ..Status::default() }),
             preview: Mutex::new((Arc::new(Vec::new()), 0, 0)),
             sensors: Mutex::new(Vec::new()),
             sensors_wanted_until: Mutex::new(Instant::now()),
-            config_mtime: Mutex::new(config_mtime()),
         }
     }
 }
 
-pub fn config_mtime() -> Option<SystemTime> {
-    std::fs::metadata(paths::config_file()).and_then(|m| m.modified()).ok()
+pub fn config_mtime(display: Display) -> Option<SystemTime> {
+    std::fs::metadata(paths::config_file(display)).and_then(|m| m.modified()).ok()
 }
 
 /// Milliseconds until the next multiple of `period_ms` of wall-clock time.
@@ -64,6 +69,14 @@ fn ms_to_boundary(period_ms: u64) -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     // +2 ms so we land just after the boundary, never just before it.
     period_ms - (now % period_ms) + 2
+}
+
+/// Where `--dry-run` puts a display's frames.
+pub fn dry_run_file(display: Display) -> &'static str {
+    match display {
+        Display::Cooler => "frame.jpg",
+        Display::Screen => "screen.jpg",
+    }
 }
 
 fn parse_hm(s: &str) -> Option<u32> {
@@ -84,8 +97,11 @@ fn night_active(cfg: &Config) -> bool {
 
 /// Memory allowed for re-encoded media frames (brightness/rotation applied).
 const PREPARED_BUDGET: usize = 24 << 20;
+/// How often a pulsing alert is redrawn.
+const PULSE_MS: u64 = 80;
 
 pub struct Engine {
+    display: Display,
     shared: Arc<Shared>,
     rx: Receiver<Event>,
     dry_run: Option<PathBuf>,
@@ -94,8 +110,13 @@ pub struct Engine {
     sensors: Sensors,
     codec: Codec,
     canvas: Canvas,
-    panel: Option<Panel>,
+    scratch: Vec<u8>,
+    panel: Option<Box<dyn Panel>>,
     next_connect: Instant,
+    /// The user asked for the next connection (see `panel::open`).
+    rescue: bool,
+    /// Backlight level this connection was last set to.
+    backlight: Option<u8>,
     media: Option<(String, MediaPack)>,
     media_idx: usize,
     next_media: Instant,
@@ -111,10 +132,14 @@ pub struct Engine {
     last_send: Instant,
     next_sample: Instant,
     alert_on: bool,
+    /// How long it takes to draw and encode a frame, in ms (a running average).
+    work_ms: f32,
     sends: VecDeque<Instant>,
     frames_sent: u64,
     seq: u64,
     last_error: Option<String>,
+    /// What is wrong with the background media. The display itself still works.
+    media_error: Option<String>,
     started: Instant,
     next_config_check: Instant,
 }
@@ -123,7 +148,9 @@ impl Engine {
     pub fn new(shared: Arc<Shared>, rx: Receiver<Event>, dry_run: Option<PathBuf>) -> Engine {
         let cfg = shared.config.lock().unwrap().clone();
         let now = Instant::now();
+        let (w, h) = cfg.canvas();
         let mut e = Engine {
+            display: shared.display,
             scene: Scene::new(&cfg),
             cfg,
             shared,
@@ -131,9 +158,12 @@ impl Engine {
             dry_run,
             sensors: Sensors::new(),
             codec: Codec::default(),
-            canvas: Canvas::new(WIDTH as usize, HEIGHT as usize),
+            canvas: Canvas::new(w, h),
+            scratch: Vec::new(),
             panel: None,
             next_connect: now,
+            rescue: false,
+            backlight: None,
             media: None,
             media_idx: 0,
             next_media: now,
@@ -147,10 +177,12 @@ impl Engine {
             last_send: now - Duration::from_secs(10),
             next_sample: now,
             alert_on: false,
+            work_ms: 0.0,
             sends: VecDeque::new(),
             frames_sent: 0,
             seq: 0,
             last_error: None,
+            media_error: None,
             started: now,
             next_config_check: now + Duration::from_secs(2),
         };
@@ -161,14 +193,24 @@ impl Engine {
     fn set_error(&mut self, e: Option<String>) {
         if e != self.last_error {
             if let Some(msg) = &e {
-                log::warn!("{msg}");
+                log::warn!("{}: {msg}", self.display);
             }
             self.last_error = e;
         }
     }
 
+    /// The connection broke: drop it and try again shortly.
+    fn lost(&mut self, e: String) {
+        self.panel = None;
+        let wait_ms = if panel::present(self.display, &self.cfg) { 500 } else { 2000 };
+        self.next_connect = Instant::now() + Duration::from_millis(wait_ms);
+        self.set_error(Some(format!("panel lost: {e}")));
+        self.last_key = None;
+    }
+
     fn load_media(&mut self, force: bool) {
         self.still = None;
+        self.media_error = None;
         self.prepared.clear();
         self.prepared_bytes = 0;
         if self.cfg.background.kind != BackgroundKind::Media || self.cfg.background.media.is_empty() {
@@ -179,15 +221,18 @@ impl Engine {
         if !force && self.media.as_ref().is_some_and(|(n, _)| *n == name) {
             return;
         }
-        match MediaPack::open(&paths::media_file(&name)) {
+        let pack = MediaPack::open(&paths::media_file(self.display, &name)).map_err(|e| e.to_string());
+        match pack.and_then(|p| p.check_size(self.cfg.canvas()).map(|()| p)) {
             Ok(p) => {
-                log::info!("media '{name}': {} frame(s)", p.len());
+                log::info!("{}: media '{name}': {} frame(s)", self.display, p.len());
                 self.media_idx = 0;
                 self.next_media = Instant::now();
                 self.media = Some((name, p));
             }
             Err(e) => {
-                self.set_error(Some(format!("media '{name}': {e}")));
+                let e = format!("media '{name}': {e}");
+                log::warn!("{}: {e}", self.display);
+                self.media_error = Some(e);
                 self.media = None;
             }
         }
@@ -197,10 +242,20 @@ impl Engine {
         let new = self.shared.config.lock().unwrap().clone();
         let media_changed = new.background.kind != self.cfg.background.kind || new.background.media != self.cfg.background.media;
         let interval_changed = new.sensor_interval_ms != self.cfg.sensor_interval_ms;
+        if new.usb_id != self.cfg.usb_id {
+            // Another device was picked as the screen.
+            self.panel = None;
+            self.next_connect = Instant::now();
+        }
         self.cfg = new;
+        let (w, h) = self.cfg.canvas();
+        let turned = (w, h) != (self.canvas.w, self.canvas.h);
+        if turned {
+            self.canvas = Canvas::new(w, h);
+        }
         self.scene.compile(&self.cfg);
-        if media_changed {
-            self.load_media(false);
+        if media_changed || turned {
+            self.load_media(turned);
         }
         self.prepared.clear();
         self.prepared_bytes = 0;
@@ -212,17 +267,23 @@ impl Engine {
         self.last_key = None;
     }
 
-    pub fn run(mut self) -> ! {
+    /// Runs until `Event::Quit`, which is handled between frames, so the panel
+    /// never sees half of one.
+    pub fn run(mut self) {
         self.update_status(false);
         loop {
             self.step();
             let wait = self.next_deadline().saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(wait) {
                 Ok(ev) => {
-                    self.handle(ev);
                     // Coalesce bursts (e.g. dragging a widget in the editor).
-                    while let Ok(ev) = self.rx.try_recv() {
+                    let mut next = Some(ev);
+                    while let Some(ev) = next {
+                        if matches!(ev, Event::Quit) {
+                            return;
+                        }
                         self.handle(ev);
+                        next = self.rx.try_recv().ok();
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -233,8 +294,7 @@ impl Engine {
 
     fn handle(&mut self, ev: Event) {
         match ev {
-            // Handled between frames, so the panel never sees half of one.
-            Event::Quit => std::process::exit(0),
+            Event::Quit => {}
             Event::ConfigChanged => self.apply_config(),
             Event::ReloadMedia => {
                 self.load_media(true);
@@ -243,6 +303,7 @@ impl Engine {
             Event::Reconnect => {
                 self.panel = None;
                 self.next_connect = Instant::now();
+                self.rescue = true;
             }
             Event::SensorsWanted => self.publish_sensors(),
         }
@@ -274,7 +335,7 @@ impl Engine {
             d = d.min(self.next_media);
         }
         if self.alert_on && self.cfg.alert.pulse {
-            d = d.min(now + Duration::from_millis(80));
+            d = d.min(now + Duration::from_millis(PULSE_MS));
         }
         d = d.min(self.next_config_check);
         d.max(now + Duration::from_millis(1))
@@ -294,9 +355,11 @@ impl Engine {
 
         // Connect / reconnect.
         if self.offline() && now >= self.next_connect {
-            match Panel::open() {
+            match panel::open(self.display, &self.cfg, self.rescue) {
                 Ok(p) => {
                     self.panel = Some(p);
+                    self.rescue = false;
+                    self.backlight = None;
                     self.set_error(None);
                     self.last_key = None;
                 }
@@ -310,7 +373,7 @@ impl Engine {
         // Sensors.
         let wanted_all = *self.shared.sensors_wanted_until.lock().unwrap() > now;
         if self.offline() {
-            // No cooler: draw nothing, only keep the editor's sensor list fresh.
+            // No panel: draw nothing, only keep the editor's sensor list fresh.
             if wanted_all && now >= self.next_sample {
                 self.next_sample = now + Duration::from_secs(1);
                 self.publish_sensors();
@@ -339,21 +402,47 @@ impl Engine {
                 if self.alert_on { v >= a.threshold - 2.0 } else { v >= a.threshold }
             });
 
-        // Advance animated media.
-        let animated = self.media.as_ref().is_some_and(|(_, p)| p.len() > 1);
-        if animated && now >= self.next_media {
-            let (_, p) = self.media.as_ref().unwrap();
-            self.media_idx = (self.media_idx + 1) % p.len();
+        // Advance animated media: usually by one frame, by more if frames take
+        // longer to send than they last. Don't try to catch up after a stall.
+        let mut frame_ms = None;
+        if let Some((_, p)) = self.media.as_ref().filter(|(_, p)| p.len() > 1) {
             let min_ms = 1000.0 / self.cfg.max_fps as f32;
-            let ms = (p.delay_ms(self.media_idx) as f32 / self.cfg.background.speed).max(min_ms);
-            // Stay on schedule, but don't try to catch up after a stall.
-            self.next_media = (self.next_media + Duration::from_micros((ms * 1000.0) as u64)).max(now);
+            let show_ms = |i: usize| (p.delay_ms(i) as f32 / self.cfg.background.speed).max(min_ms);
+            for _ in 0..10 {
+                if now < self.next_media {
+                    break;
+                }
+                self.media_idx = (self.media_idx + 1) % p.len();
+                self.next_media += Duration::from_micros((show_ms(self.media_idx) * 1000.0) as u64);
+            }
+            self.next_media = self.next_media.max(now);
+            frame_ms = Some(show_ms(self.media_idx));
+        }
+        if self.alert_on && self.cfg.alert.pulse {
+            frame_ms = Some(frame_ms.unwrap_or(f32::MAX).min(PULSE_MS as f32));
         }
 
         let night = night_active(&self.cfg);
-        let brightness =
+        let mut brightness =
             if night && self.cfg.night.action == NightAction::Dim { self.cfg.brightness.min(self.cfg.night.brightness) } else { self.cfg.brightness };
-        let frame = self.produce(night, brightness);
+        if self.display.has_backlight() {
+            let level = if self.content_on() { brightness } else { 0 };
+            if self.backlight.replace(level) != Some(level)
+                && let Some(Err(e)) = self.panel.as_mut().map(|p| p.set_backlight(level))
+            {
+                self.lost(e);
+                self.update_status(night);
+                return;
+            }
+            // The panel does it; leave the pixels alone.
+            brightness = 100;
+        }
+        // What drawing the frame takes is missing for sending it.
+        let work = Instant::now();
+        let frame = self.produce(night, brightness, frame_ms.map(|ms| ms - self.work_ms));
+        if frame.is_some() {
+            self.work_ms += (work.elapsed().as_secs_f32() * 1000.0 - self.work_ms) * 0.1;
+        }
         match frame {
             Some(f) => self.send(f),
             None => {
@@ -367,8 +456,9 @@ impl Engine {
         self.update_status(night);
     }
 
-    /// Returns a new frame if the picture changed, None if the last one still applies.
-    fn produce(&mut self, night: bool, brightness: u8) -> Option<Arc<Vec<u8>>> {
+    /// Returns a new frame if the picture changed, None if the last one still
+    /// applies. If something moves, there are `send_ms` to send it.
+    fn produce(&mut self, night: bool, brightness: u8, send_ms: Option<f32>) -> Option<Arc<Vec<u8>>> {
         let off = !self.content_on();
         let now_l = Local::now();
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -379,8 +469,9 @@ impl Engine {
             }
             self.last_key = Some(h.finish());
             let b = self.black.get_or_insert_with(|| {
-                let cv = Canvas::new(WIDTH as usize, HEIGHT as usize);
-                Arc::new(Codec::default().encode(&cv, 0, 100, 80))
+                let cv = Canvas::new(self.canvas.w, self.canvas.h);
+                let format = JpegFormat { quality: 80, ..self.cfg.jpeg_format(None) };
+                Arc::new(Codec::default().encode(&cv, self.display.wire_rotation(self.cfg.rotation), 100, &format))
             });
             return Some(b.clone());
         }
@@ -404,8 +495,8 @@ impl Engine {
         }
         self.last_key = Some(key);
 
-        let rot = self.cfg.rotation;
-        let q = self.cfg.jpeg_quality;
+        let rot = self.display.wire_rotation(self.cfg.rotation);
+        let format = self.cfg.jpeg_format(send_ms);
         let has_widgets = self.scene.has_widgets(&self.cfg);
         let overlay = Overlay { alert: alert_level, alert_color: self.cfg.alert.color };
 
@@ -413,12 +504,12 @@ impl Engine {
             let idx = self.media_idx % pack.len();
             // Fast path: media alone needs no drawing at all.
             if !has_widgets && alert_level == 0.0 && self.cfg.background.dim == 0 {
-                if rot == 0 && brightness == 100 {
+                if rot == pack.shape.turn && brightness == 100 {
                     return Some(Arc::new(pack.frame(idx).to_vec()));
                 }
                 let pk = {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    (rot, brightness, q).hash(&mut h);
+                    (rot, brightness, format.quality).hash(&mut h);
                     h.finish()
                 };
                 if pk != self.prepared_key || self.prepared.len() != pack.len() {
@@ -430,10 +521,10 @@ impl Engine {
                 if let Some(f) = self.prepared[idx].clone() {
                     return Some(f);
                 }
-                if codec::decode_into(pack.frame(idx), &mut self.canvas.px, WIDTH as usize, HEIGHT as usize).is_err() {
+                if pack.decode(idx, &mut self.canvas, &mut self.scratch).is_err() {
                     return None;
                 }
-                let f = Arc::new(self.codec.encode(&self.canvas, rot, brightness, q));
+                let f = Arc::new(self.codec.encode(&self.canvas, rot, brightness, &format));
                 if self.prepared_bytes + f.len() <= PREPARED_BUDGET {
                     self.prepared_bytes += f.len();
                     self.prepared[idx] = Some(f.clone());
@@ -442,11 +533,8 @@ impl Engine {
             }
             // Overlay path: decode the frame under the widgets.
             let ok = if pack.len() == 1 {
-                if self.still.is_none() {
-                    let mut px = vec![0; (WIDTH * HEIGHT * 3) as usize];
-                    if codec::decode_into(pack.frame(0), &mut px, WIDTH as usize, HEIGHT as usize).is_ok() {
-                        self.still = Some(px);
-                    }
+                if self.still.is_none() && pack.decode(0, &mut self.canvas, &mut self.scratch).is_ok() {
+                    self.still = Some(self.canvas.px.clone());
                 }
                 match &self.still {
                     Some(px) => {
@@ -456,13 +544,13 @@ impl Engine {
                     None => false,
                 }
             } else {
-                codec::decode_into(pack.frame(idx), &mut self.canvas.px, WIDTH as usize, HEIGHT as usize).is_ok()
+                pack.decode(idx, &mut self.canvas, &mut self.scratch).is_ok()
             };
             self.scene.draw(&self.cfg, &mut self.canvas, ok, &self.sensors, &now_l, overlay);
         } else {
             self.scene.draw(&self.cfg, &mut self.canvas, false, &self.sensors, &now_l, overlay);
         }
-        Some(Arc::new(self.codec.encode(&self.canvas, rot, brightness, q)))
+        Some(Arc::new(self.codec.encode(&self.canvas, rot, brightness, &format)))
     }
 
     fn send(&mut self, jpeg: Arc<Vec<u8>>) {
@@ -471,15 +559,12 @@ impl Engine {
         let fresh = self.last_jpeg.as_ref().is_none_or(|l| !Arc::ptr_eq(l, &jpeg));
         if let Some(dir) = &self.dry_run {
             if fresh {
-                let _ = paths::write_atomic(&dir.join("frame.jpg"), &jpeg);
+                let _ = paths::write_atomic(&dir.join(dry_run_file(self.display)), &jpeg);
             }
         } else if let Some(p) = self.panel.as_mut()
             && let Err(e) = p.send(&jpeg)
         {
-            self.panel = None;
-            self.next_connect = now + Duration::from_millis(if crate::usb::present() { 500 } else { 2000 });
-            self.set_error(Some(format!("panel lost: {e}")));
-            self.last_key = None;
+            self.lost(e);
         }
         self.frames_sent += 1;
         self.sends.push_back(now);
@@ -488,20 +573,20 @@ impl Engine {
         }
         if fresh {
             self.seq += 1;
-            *self.shared.preview.lock().unwrap() = (jpeg.clone(), self.cfg.rotation, self.seq);
+            *self.shared.preview.lock().unwrap() = (jpeg.clone(), self.display.wire_rotation(self.cfg.rotation), self.seq);
         }
         self.last_jpeg = Some(jpeg);
     }
 
     fn check_config_file(&mut self) {
-        let m = config_mtime();
+        let m = config_mtime(self.display);
         let mut known = self.shared.config_mtime.lock().unwrap();
         if m.is_some() && m != *known {
             *known = m;
             drop(known);
-            match Config::load(&paths::config_file()) {
+            match Config::load(self.display, &paths::config_file(self.display)) {
                 Ok(c) => {
-                    log::info!("config file changed on disk, reloading");
+                    log::info!("{}: config file changed on disk, reloading", self.display);
                     *self.shared.config.lock().unwrap() = c;
                     self.apply_config();
                 }
@@ -511,12 +596,11 @@ impl Engine {
     }
 
     fn update_status(&mut self, night: bool) {
-        let mut s = self.shared.status.lock().unwrap();
-        s.version = env!("CARGO_PKG_VERSION").into();
-        s.connected = self.panel.is_some();
-        s.model = self.panel.as_ref().map(|p| p.info.model_name().to_string());
-        s.pm = self.panel.as_ref().map(|p| p.info.pm);
-        s.sub = self.panel.as_ref().map(|p| p.info.sub);
+        let mut s = Status { version: env!("CARGO_PKG_VERSION").into(), ..Status::default() };
+        if let Some(p) = &self.panel {
+            s.connected = true;
+            p.describe(&mut s);
+        }
         s.dry_run = self.dry_run.is_some();
         s.fps = if self.sends.len() > 1 {
             let span = self.sends.back().unwrap().duration_since(*self.sends.front().unwrap()).as_secs_f32();
@@ -526,10 +610,11 @@ impl Engine {
         };
         s.frames_sent = self.frames_sent;
         s.last_frame_bytes = self.last_jpeg.as_ref().map_or(0, |j| j.len() as u32);
-        s.last_error = self.last_error.clone();
+        s.last_error = self.last_error.clone().or_else(|| self.media_error.clone());
         s.uptime_s = self.started.elapsed().as_secs();
         s.night_active = night;
         s.alert_active = self.alert_on;
         s.media_frames = self.media.as_ref().map_or(0, |(_, p)| p.len());
+        *self.shared.status.lock().unwrap() = s;
     }
 }

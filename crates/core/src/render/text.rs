@@ -110,9 +110,16 @@ fn rasterize(font: &Font, ch: char, size: f32, phase: i32) -> Glyph {
 
 type GlyphKey = (u8, char, u32, u8);
 
+/// Text above this size gets curves of its own: those made for smaller text
+/// would show as polygons.
+const LARGE: f32 = 160.0;
+
 #[derive(Default)]
 pub struct Fonts {
+    /// For small text, and for measuring all of it.
     fonts: [Option<Font>; 3],
+    /// For text above `LARGE`.
+    large: [Option<Font>; 3],
     glyphs: HashMap<GlyphKey, Glyph>,
     /// Cap height as a fraction of the font size.
     caps: [f32; 3],
@@ -128,13 +135,14 @@ fn idx(k: FontKind) -> usize {
     }
 }
 
+/// Parse an embedded font on first use, its curves good for text of `scale` px.
+fn load(slot: &mut Option<Font>, k: FontKind, scale: f32) -> &Font {
+    slot.get_or_insert_with(|| Font::from_bytes(font_bytes(k), FontSettings { scale, ..Default::default() }).expect("embedded font"))
+}
+
 impl Fonts {
     fn font(&mut self, k: FontKind) -> &Font {
-        let i = idx(k);
-        self.fonts[i].get_or_insert_with(|| {
-            let bytes = [REGULAR, BOLD, MONO][i];
-            Font::from_bytes(bytes, FontSettings { scale: 64.0, ..Default::default() }).expect("embedded font")
-        })
+        load(&mut self.fonts[idx(k)], k, 64.0)
     }
 
     /// Nudge `size` so capitals and digits are a whole number of pixels tall,
@@ -154,7 +162,8 @@ impl Fonts {
             if self.glyphs.len() > 1500 {
                 self.glyphs.clear();
             }
-            let g = rasterize(self.font(k), ch, size, phase);
+            let font = if size > LARGE { load(&mut self.large[idx(k)], k, 400.0) } else { self.font(k) };
+            let g = rasterize(font, ch, size, phase);
             self.glyphs.insert(key, g);
         }
         self.glyphs.get_mut(&key).unwrap()

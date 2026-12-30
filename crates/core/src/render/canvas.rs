@@ -21,6 +21,16 @@ fn cov(d: f32) -> f32 {
     d.clamp(0.0, 1.0)
 }
 
+#[inline(always)]
+fn blend_px(p: &mut [u8; 3], c: Rgba, coverage: f32) {
+    let a = (c.3 as f32 * coverage) as u32;
+    if a >= 255 {
+        *p = [c.0, c.1, c.2];
+    } else if a > 0 {
+        *p = [mix(p[0], c.0, a), mix(p[1], c.1, a), mix(p[2], c.2, a)];
+    }
+}
+
 /// Angle of (dx, dy) in degrees, 0 at 12 o'clock, clockwise, in [0, 360).
 #[inline(always)]
 fn clock_angle(dx: f32, dy: f32) -> f32 {
@@ -35,20 +45,9 @@ impl Canvas {
 
     #[inline(always)]
     pub fn blend(&mut self, x: usize, y: usize, c: Rgba, coverage: f32) {
-        let a = (c.3 as f32 * coverage) as u32;
-        if a == 0 {
-            return;
-        }
         let i = (y * self.w + x) * 3;
-        let p = &mut self.px[i..i + 3];
-        if a >= 255 {
-            p[0] = c.0;
-            p[1] = c.1;
-            p[2] = c.2;
-        } else {
-            p[0] = mix(p[0], c.0, a);
-            p[1] = mix(p[1], c.1, a);
-            p[2] = mix(p[2], c.2, a);
+        if let Some(p) = self.px[i..].first_chunk_mut::<3>() {
+            blend_px(p, c, coverage);
         }
     }
 
@@ -113,17 +112,31 @@ impl Canvas {
         let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
         let (x0, y0, x1, y1) = self.bbox(l, t, l + w, t + h);
         let (hw, hh) = (w / 2.0 - r, h / 2.0 - r);
+        let coverage = |x: usize, py: f32| {
+            let px = (x as f32 + 0.5 - cx).abs() - hw;
+            // Signed distance to a rounded box.
+            let (qx, qy) = (px.max(0.0), py.max(0.0));
+            let d = (qx * qx + qy * qy).sqrt() + px.max(py).min(0.0) - r;
+            cov(0.5 - d)
+        };
+        // Between the corners, all pixels of a row are covered alike.
+        let between = |x: &usize| (*x as f32 + 0.5 - cx).abs() - hw <= -0.5;
+        let m0 = (x0..x1).find(between).unwrap_or(x1);
+        let m1 = (m0..x1).find(|x| !between(x)).unwrap_or(x1);
+        let color = |x: usize| color(((x as f32 + 0.5 - l) / w).clamp(0.0, 1.0));
         for y in y0..y1 {
             let py = (y as f32 + 0.5 - cy).abs() - hh;
-            for x in x0..x1 {
-                let px = (x as f32 + 0.5 - cx).abs() - hw;
-                // Signed distance to a rounded box.
-                let (qx, qy) = (px.max(0.0), py.max(0.0));
-                let d = (qx * qx + qy * qy).sqrt() + px.max(py).min(0.0) - r;
-                let c = cov(0.5 - d);
+            for x in (x0..m0).chain(m1..x1) {
+                let c = coverage(x, py);
                 if c > 0.0 {
-                    let u = ((x as f32 + 0.5 - l) / w).clamp(0.0, 1.0);
-                    self.blend(x, y, color(u), c);
+                    self.blend(x, y, color(x), c);
+                }
+            }
+            if m0 < m1 {
+                let c = coverage(m0, py);
+                let row = &mut self.px[(y * self.w + m0) * 3..(y * self.w + m1) * 3];
+                for (i, p) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    blend_px(p, color(m0 + i), c);
                 }
             }
         }
@@ -176,9 +189,16 @@ impl Canvas {
         };
         let (c0, c1) = (cap(start), cap(start + sweep));
         let rad = PI / 180.0;
+        // How far a circle reaches to the left and right of the centre in this row.
+        let reach = |r: f32, dy: f32| (r * r - dy * dy).max(0.0).sqrt();
         for y in y0..y1 {
             let dy = y as f32 + 0.5 - cy;
-            for x in x0..x1 {
+            // Most of the box is outside the ring or in its hole. Pass over that,
+            // staying a pixel away from the ring.
+            let (outer, hole) = (reach(ro, dy) + 1.0, reach((r - half - 0.5).max(0.0), dy) - 2.0);
+            let (first, last) = (x0.max((cx - outer).max(0.0) as usize), x1.min((cx + outer).max(0.0) as usize + 1));
+            let gap = if hole > 0.0 { ((cx - hole).max(0.0) as usize, (cx + hole).max(0.0) as usize) } else { (last, last) };
+            for x in (first..gap.0.min(last)).chain(gap.1.max(first)..last) {
                 let dx = x as f32 + 0.5 - cx;
                 let d = (dx * dx + dy * dy).sqrt();
                 let cr = cov(half - (d - r).abs() + 0.5);
